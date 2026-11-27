@@ -50,7 +50,7 @@ pnpm lint:ssr       # SSR 兼容性扫描
 pnpm release:manual # 本地手动发布 @fluere-vue/*（首发 bootstrap；CI 自动发布走 .github/workflows/release.yml）
 ```
 
-> **✅ 每次任务后必须全检查通过再收工 / 提交**：任何改动（代码 / 文档 / 测试 / 样式，含纯格式调整）落盘后，**必须**完整跑一遍 `pnpm check`（lint + format + tsc + i18n:check + version:check）与 `pnpm test`、`pnpm lint:ssr`，**三条全绿才算完成**，然后才能提交。`lint` 有警告、`format --check` 有非 0、`tsc` 有类型错误都不能提交——先修复再提交，不允许用 `--no-verify` / 跳过检查的方式绕过。
+> **每次任务有改动，先验证，再自动提交。** 代码、文档、测试、样式和纯格式调整均须完整运行 `pnpm check`（lint + format + tsc + i18n:check + version:check）、`pnpm test` 和 `pnpm lint:ssr`。检查失败或 lint 有警告时，先修复再重跑，禁止用 `--no-verify` 绕过检查。全部适用的交付检查通过后，按【开发前必读】第 8 条自动创建本地 Git 提交，只包含本次任务的改动，无需等用户再次要求提交。
 
 ## 标准开发流程（新增 / 修改组件）
 
