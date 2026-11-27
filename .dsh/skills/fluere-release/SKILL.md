@@ -1,12 +1,12 @@
 ---
 name: fluere-release
-description: FluereVue 全链路发版（npm 六包 + 文档站）：更新 README 版本指引、seed 基版本与 changeset、SSH 推 GitHub 由 Actions 发布 npm、同步 OneDev 触发文档站部署，并验证 npm 与文档站版本。支持指定目标版本号。
+description: FluereVue 全链路发版（npm 六包 + 文档站）：核对 README 项目进度、seed 基版本与 changeset、SSH 推 GitHub 由 Actions 发布 npm、同步 OneDev 触发文档站部署，并验证 npm 与文档站版本。支持指定目标版本号。
 whenToUse: 用户要求「发版 / 发布 / release / 上线新版本 / 把某个版本发到 npm 与文档站」时用 `/fluere-release 帮我发版 [版本号]` 触发；也用于只重跑链路中的某一段（如仅同步 OneDev、仅做发布后验版）。
 ---
 
 # FluereVue 发版流水线
 
-把一次真实发版从「改 README」到「npm + 文档站可验证」收敛成固定顺序，并把踩过的坑写进步骤。
+把一次真实发版从「核对项目进度」到「npm + 文档站可验证」收敛成固定顺序，并把踩过的坑写进步骤。
 本技能只负责**本仓库**（`@fluere-vue/*` 六包 + Nuxt 文档站）的发版；版本策略与回滚细则以 [docs/release.md](../../../docs/release.md) 为准，本技能不重复其理论部分。
 
 ## 用法
@@ -83,12 +83,9 @@ node -p "require('./package.json').version"   # 必须等于 <VERSION>，否则�
 
 ## 2. 发布步骤
 
-### Step 1 — README 版本指引
+### Step 1 — 核对 README 项目进度
 
-把 [README.md](../../../README.md) 与 [README.en-US.md](../../../README.en-US.md) 的「当前版本」改成 `<VERSION>`，并同步安装指引：
-
-- 预发布**不会移动 `latest`**，要写明 `pnpm add` 默认取到的是旧版；装本次版本请用 `@fluere-vue/ui@<VERSION>` 或 `@alpha`。
-- 组件里程碑段落里「已发布的 `<旧版本>` 尚未包含 …」这类话要一并改成 `<VERSION>` 的事实。
+若本次发布改变了 README 所述进度，同步更新[英文主文档](../../../README.md)和[各语种译本](../../../docs/readme/)。版本号取自根 `package.json`，详见[版本策略](../../../docs/release.md#版本策略)。
 
 ### Step 2 — seed 基版本 + changeset
 
@@ -111,8 +108,11 @@ pnpm check && pnpm test
 ### Step 4 — 提交并推 GitHub（SSH 凭证）
 
 ```bash
-git add README.md README.en-US.md package.json packages/*/package.json .changeset/<新 changeset>.md
-git commit -m "docs: 📝 更新 README 当前版本指引为 <VERSION>"
+# 若更新了项目进度，先提交对应的文档改动
+git add README.md docs/readme/README.*.md
+git commit -m "docs: 📝 同步 README 项目进度"
+
+git add package.json packages/*/package.json .changeset/<新 changeset>.md
 git commit -m "chore(release): 🔥 全仓版本 seed 到 <SEED> 并新增 <VERSION> changeset"
 
 git remote set-url github "git@github.com:<OWNER>/<REPO>.git"   # 推送一律走 SSH
@@ -238,7 +238,7 @@ git fetch --no-tags github 'refs/tags/@<SCOPE>/<pkg>@<VERSION>:refs/tags/@<SCOPE
 
 ## 4. 验收清单（发版完成 = 全勾）
 
-- [ ] 两份 README 的当前版本 = `<VERSION>`，安装指引写明 `latest` 不动与锁定写法
+- [ ] 英文主 README 与各语种译本的进度描述一致，符合本次发布内容
 - [ ] 根 + 六包版本一致，changeset 已被消费（`.changeset/pre/` 里能看到，`.changeset/*.md` 为空）
 - [ ] `pnpm check` / `pnpm test` 本地全绿
 - [ ] GitHub `Release` run 的 `pack` / `publish` 全绿；`main` 上的 `CI` 全绿

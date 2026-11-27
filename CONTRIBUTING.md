@@ -15,7 +15,7 @@ cd fluere-vue && pnpm install
 pnpm dev          # 文档站 http://localhost:60727
 ```
 
-其他常用命令见 [README · 本地开发](./README.md#本地开发)。
+本地运行仓库检查的命令见 [CI · 本地复现](./docs/ci.md#本地复现)。
 
 ## 先读什么
 

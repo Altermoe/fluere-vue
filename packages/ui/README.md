@@ -102,7 +102,7 @@ const locale = ref<'zh-Hans' | 'en'>('en')
 
 ## 相关文档
 
-- [根 README](../../README.md) — 项目定位、安装、快速开始、组件进度表
+- [项目简介](../../docs/readme/README.zh-CN.md) — 快速预览、启动方式与项目进度
 - [文档站](../../apps/docs) — 组件规格与在线示例（本地 `pnpm dev`，http://localhost:60727/components/）
 - [AGENTS.md](../../AGENTS.md) — 开发约定与新增组件流程
 - [docs/style-spec.md](../../docs/style-spec.md) — 对齐源与验证方法
