@@ -26,6 +26,7 @@
       "radio-group": "Choose one option from a mutually exclusive group.",
       "slider": "Drag to pick a value along a continuous range.",
       "switch": "Toggle between an on and off state.",
+      "date-picker": "Choose a date with scroll wheels and confirm to save it.",
       "config-provider": "The locale injection point for the library's built-in text: switch language and override individual strings.",
       "content-dialog": "A modal dialog: title + body + primary / secondary / close buttons.",
       "info-badge": "A non-intrusive small badge: dot / value / icon states.",
@@ -203,6 +204,20 @@
         "foregroundLabel": "--fui-text-foreground: override the foreground in one line",
         "foregroundPrimary": "Primary foreground (default colorNeutralForeground1)",
         "foregroundSecondary": "Secondary foreground (overridden to colorNeutralForeground3, corresponding to TextFillColorSecondary)"
+      }
+    },
+    "date-picker": {
+      "basic": {
+        "header": "Check-in date",
+        "clear": "Clear date",
+        "selected": "Selected date {value}",
+        "empty": "No date selected"
+      },
+      "states": {
+        "header": "Enrollment date",
+        "description": "Choose a year from 2023 to 2027.",
+        "annual": "Annual reminder",
+        "disabled": "Last updated"
       }
     },
     "select": {

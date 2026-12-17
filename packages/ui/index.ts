@@ -15,6 +15,7 @@ import FluereCheckbox from './src/checkbox/checkbox.vue'
 import FluereCombobox from './src/combobox/combobox.vue'
 import FluereConfigProvider from './src/config-provider/config-provider.vue'
 import FluereContentDialog from './src/content-dialog/content-dialog.vue'
+import FluereDatePicker from './src/date-picker/date-picker.vue'
 import { FLYOUT_TIERS, acquireLayer, openLayerCount } from './src/flyout/layer-stack'
 import { useFlyout } from './src/flyout/use-flyout'
 // 共享原语（0.4.0 基建）：先 import 再本地 export —— 与下面组件一致。
@@ -66,6 +67,7 @@ export {
   FluereCombobox,
   FluereConfigProvider,
   FluereContentDialog,
+  FluereDatePicker,
   FluereInfoBadge,
   FluereInfoBar,
   FluereInput,
@@ -148,6 +150,10 @@ export type {
   FluereCaptionButtonsLabels,
   FluereCaptionButtonsProps,
 } from './src/app-window/types'
+export type {
+  FluereDatePickerProps,
+  FluereDatePickerChangeEventArgs,
+} from './src/date-picker/date-picker.vue'
 export type { FluereCheckboxProps } from './src/checkbox/checkbox.vue'
 export type { FluereConfigProviderProps } from './src/config-provider/config-provider.vue'
 export type {

@@ -12,8 +12,8 @@ nav:
 `FluereConfigProvider` 是它们的 locale 注入点：把它包在任何组件之上，即可切换整棵
 子树的内建文案，或按 locale × scope 覆盖个别措辞。
 
-> 一期语言：`zh-Hans`（默认，兼容 `zh-CN` / `zh`）与 `en`；日期 / 数字格式化走
-> `Intl`，不受本 Provider 影响（数字框的 locale prop 见 NumberBox）。
+> 支持 `zh-Hans`（默认，兼容 `zh-CN` / `zh`）与 `en`。Date Picker 的列顺序和内置文案会随语言切换，
+> 绑定值仍为 `YYYY-MM-DD`。数字格式化请参阅 Number Box 的 `locale` 属性。
 
 ## 基础用法
 
@@ -83,8 +83,8 @@ const locale = ref<'zh-Hans' | 'en'>('en')
 
 ## 无障碍与回退
 
-- 内建文案主要为 AT 用的可访问名（loading / close / scroll 等），不是可见文本；
-  可见文案依旧由消费方（常经 `label` / header / 插槽）提供。
+- 内建文案包括加载、关闭、滚动等操作的可访问名，以及 Date Picker 的年、月、日占位符。
+  应用可通过 `header` 或插槽提供业务文案。
 - 开发环境缺 key 会告警并回退到 `en`；生产静默回退，不刷屏。
 - SSR 安全：Provider 的 locale / messages 均为实例级（provide/inject），
   并发渲染互不串语言；`packages/ui/src/__tests__/ssr-smoke.test.ts` 覆盖了

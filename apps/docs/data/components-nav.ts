@@ -21,7 +21,7 @@
  *     → 对应单值控件的 range 模式；Month / Month Range / Year / Year Range Picker →
  *     CalendarView 的 `DisplayMode` 档位。
  *   保留下来的待实现项（Autocomplete / Listbox / Pin Input / Rating / Tags Input /
- *   Color Area / Color Field / Color Slider / Calendar / Date Field / Date Picker /
+ *   Color Area / Color Field / Color Slider / Calendar / Date Field /
  *   Time Field / Avatar / Drawer / Menubar / Pagination / Popover / Splitter / Stepper /
  *   Toast / Tree）均有 WinUI 独立控件、或需要新的交互 / 几何 / 数据层；删除项不得再被
  *   当成「新组件」加回。
@@ -37,6 +37,7 @@ import {
   FluentIconAppsListDetail24Regular,
   FluentIconArrowSplit24Regular,
   FluentIconBadge24Regular,
+  FluentIconCalendarDate24Regular,
   FluentIconCheckboxChecked24Regular,
   FluentIconCircleHalfFill24Regular,
   FluentIconContentView24Regular,
@@ -246,7 +247,13 @@ const componentNavGroups: ComponentNavGroup[] = [
     items: [
       { slug: 'calendar', name: 'Calendar', implemented: false },
       { slug: 'date-field', name: 'Date Field', implemented: false },
-      { slug: 'date-picker', name: 'Date Picker', implemented: false },
+      {
+        slug: 'date-picker',
+        name: 'Date Picker',
+        implemented: true,
+        summaryKey: 'date-picker',
+        icon: FluentIconCalendarDate24Regular,
+      },
       { slug: 'time-field', name: 'Time Field', implemented: false },
     ],
   },

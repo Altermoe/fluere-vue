@@ -1,5 +1,6 @@
 import type { LocaleOverrideMessages } from '@fluere-vue/hooks'
 import { appWindowLocale, captionButtonsLocale } from '../src/app-window/locale'
+import { datePickerLocale } from '../src/date-picker/locale'
 import { infoBarLocale } from '../src/infobar/locale'
 import { inputLocale } from '../src/input/locale'
 import { numberBoxLocale } from '../src/number-box/locale'
@@ -15,6 +16,7 @@ import { splitButtonLocale } from '../src/split-button/locale'
 export const en: LocaleOverrideMessages = {
   'app-window': appWindowLocale.en,
   'caption-buttons': captionButtonsLocale.en,
+  'date-picker': datePickerLocale.en,
   'input': inputLocale.en,
   'infobar': infoBarLocale.en,
   'number-box': numberBoxLocale.en,

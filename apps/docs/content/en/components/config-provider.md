@@ -13,9 +13,9 @@ built-in locale **zh-Hans**. `FluereConfigProvider` is the injection point: wrap
 around any components to switch the built-in strings for the whole subtree, or override
 individual strings per `locale × scope`.
 
-> Phase-one languages: `zh-Hans` (default; `zh-CN` / `zh` are aliased to it) and `en`.
-> Date / number formatting goes through `Intl` and is unaffected by this provider
-> (see the `locale` prop on NumberBox).
+> The provider supports `zh-Hans` (the default, also available as `zh-CN` or `zh`) and `en`.
+> Date Picker follows the locale for column order and built-in text. Its bound value stays in
+> `YYYY-MM-DD` format. For number formatting, see the `locale` prop on Number Box.
 
 ## Basic usage
 
@@ -90,9 +90,9 @@ or in `packages/ui/src/<component>/locale.ts`.
 
 ## Accessibility and fallback
 
-- The built-in strings are mostly AT-facing accessible names (loading / close / scroll),
-  not visible text; visible text is still provided by the consumer (typically via
-  `label`, header or slots).
+- Built-in strings include accessible names for loading, closing, and scrolling,
+  plus Date Picker placeholders for the year, month, and day. Use `header` or slots
+  for application-specific text.
 - In development, a missing key warns and falls back to `en`; in production it falls back
   silently.
 - SSR-safe: the provider's locale / messages are instance-scoped (provide/inject), so

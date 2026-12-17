@@ -21,6 +21,7 @@ import FluereCheckbox from '../checkbox/checkbox.vue'
 import FluereCombobox from '../combobox/combobox.vue'
 import FluereConfigProvider from '../config-provider/config-provider.vue'
 import FluereContentDialog from '../content-dialog/content-dialog.vue'
+import FluereDatePicker from '../date-picker/date-picker.vue'
 import FluereInfoBadge from '../info-badge/info-badge.vue'
 import FluereInfoBar from '../infobar/infobar.vue'
 import FluereInput from '../input/input.vue'
@@ -169,6 +170,17 @@ describe('SSR 兼容性冒烟测试', () => {
     // Minimum/Maximum 被改写时才拼进 UIA name 的口径）
     expect(html).not.toContain('aria-valuemin')
     expect(html).not.toContain('aria-valuemax')
+  })
+
+  it('FluereDatePicker 直出本地化日期和表单值，预开时也不渲染滚轮浮层', async () => {
+    const html = await renderUnder('en', () =>
+      h(FluereDatePicker, { modelValue: '2024-02-29', name: 'birthday', open: true }),
+    )
+    expect(html).toContain('aria-haspopup="dialog"')
+    expect(html).toContain('February')
+    expect(html).toContain('value="2024-02-29"')
+    expect(html).not.toContain('role="dialog"')
+    expect(html).not.toContain('role="spinbutton"')
   })
 
   it('FluereProgressRing 可服务端渲染（纯 SVG + CSS 动画，setup 无浏览器 API 依赖）', async () => {

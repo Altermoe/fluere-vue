@@ -2,6 +2,7 @@
 /* oxlint-disable unicorn/filename-case */
 import type { LocaleOverrideMessages } from '@fluere-vue/hooks'
 import { appWindowLocale, captionButtonsLocale } from '../src/app-window/locale'
+import { datePickerLocale } from '../src/date-picker/locale'
 import { infoBarLocale } from '../src/infobar/locale'
 import { inputLocale } from '../src/input/locale'
 import { numberBoxLocale } from '../src/number-box/locale'
@@ -24,6 +25,7 @@ import { splitButtonLocale } from '../src/split-button/locale'
 export const zhHans: LocaleOverrideMessages = {
   'app-window': appWindowLocale.zhHans,
   'caption-buttons': captionButtonsLocale.zhHans,
+  'date-picker': datePickerLocale.zhHans,
   'input': inputLocale.zhHans,
   'infobar': infoBarLocale.zhHans,
   'number-box': numberBoxLocale.zhHans,
