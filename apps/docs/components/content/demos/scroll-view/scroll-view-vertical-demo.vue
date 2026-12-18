@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { FluereScrollView } from '@fluere-vue/ui'
 
-const { t } = useDocsI18n()
+const { t, locale } = useDocsI18n()
 
 /* 演示常量（避免 lint no-magic-numbers） */
 const VERTICAL_ROW_COUNT = 18
@@ -9,7 +9,10 @@ const VERTICAL_ROW_COUNT = 18
 
 <template>
   <div class="h-80">
-    <FluereScrollView class="h-full">
+    <FluereScrollView
+      :locale="locale"
+      class="h-full"
+    >
       <div class="p-fluent-l space-y-fluent-s">
         <div
           v-for="index in VERTICAL_ROW_COUNT"

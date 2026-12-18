@@ -1,21 +1,15 @@
-/* ------------------------------------------------------------------ */
-/* 视觉对齐 WinUI 3 overlay ScrollBar                                   */
-/*                                                                     */
-/*  - 命中区 / 轨道宽度 12px（ScrollBarSize）                            */
-/*  - 滑块厚度：收起 2px → 展开 6px（ScrollBarThumbThickness）           */
-/*  - 展开态滑块与轨道边缘保持 3px 间隙；收起 / 展开共用同一「外边缘      */
-/*    内缩」，缩放锚点固定在外边缘，因此展开前后滑块右（下）边缘到边界的   */
-/*    距离稳定（不会随轨道展开而漂移）                                   */
-/*  - 轨道为药丸形，两端各有圆角三角形步进按钮（长按可连续滚动）；       */
-/*    滑块行程两端内缩一个按钮 band，滚到两端不会压住按钮               */
-/*  - 颜色取 Fluent 2 语义 token，就近映射 WinUI 的                     */
-/*    ControlFillColorDefault 复合值（#f9f9f9 / #2c2c2c）：             */
-/*      track = colorNeutralBackground8（#fcfcfc / #292929）            */
-/*      thumb = colorNeutralForeground1（#242424 / #ffffff 高对比反色）  */
-/*  - 展开 / 收起只改 opacity / transform（合成层属性），不触发回流与重排 */
-/*  - 进入用 decelerate、退出用 accelerate（Fluent 动效约定）            */
-/* ------------------------------------------------------------------ */
-
+/*
+ * WinUI Gallery v3.1.0 → microsoft-ui-xaml winui3/release/2.7.1-experimental（b237d09）
+ * src/controls/dev/ScrollView/ScrollView.xaml、ScrollView_themeresources.xaml，
+ * src/controls/dev/CommonStyles/ScrollBar_themeresources.xaml。
+ * PART_HorizontalScrollBar 和 PART_VerticalScrollBar 均使用默认 ScrollBar 模板。
+ * 复测：在双轴 auto 示例悬停单轴，冻结该轴 getAnimations({ subtree:true })，
+ * 按 delay + duration 检查轨道 opacity（400→483ms）、滑块径向尺寸（400→567ms）；
+ * 移出从 500ms 开始收起，另一轴保留细滑块，透明角落为 14×14。
+ * Chromium 实测（400×480 视口，1600×2400 内容），竖条宽 12px，
+ * 400 / 441.5 / 567ms 的滑块宽 2 / 4.75 / 6px，轨道不透明度 0 / 0.5 / 1，
+ * 横条滑块保持 2px，按压箭头 scale 为 0.875，减少动效时为 1。
+ */
 .fui-scrollview {
   position: relative;
   overflow: hidden;
@@ -23,40 +17,44 @@
   min-width: 0;
   min-height: 0;
 
-  /* ---- 滚动条几何（组件级可覆写） ---- */
-  --fui-scrollview-bar-size: 12px;
-  /* 厚度用无单位数值定义，便于同时派生 px 尺寸与「收起 / 展开」缩放比 */
-  --fui-scrollview-thumb-size: 6;
-  --fui-scrollview-thumb-size-collapsed: 2;
-  /* 展开态滑块到轨道边缘的间隙，收起态沿用同一外边缘内缩 */
-  --fui-scrollview-thumb-gap: 3px;
-  /* 两端步进按钮占用的 band：滑块行程两端都内缩该值，避免滚到两端时与按钮重叠。
-     该值同时是 useScrollBars / useScrollbarInput 读取的「行程内缩」（thumb 的 top/left）。 */
-  --fui-scrollview-thumb-travel-inset: var(--fui-scrollview-bar-size);
-  --fui-scrollview-thumb-scale-collapsed: calc(
-    var(--fui-scrollview-thumb-size-collapsed) / var(--fui-scrollview-thumb-size)
+  /* ScrollViewScrollBarsMargin、ScrollBarSize，双轴交界处让出含两侧 1px 的槽。 */
+  --fui-scrollview-bar-margin: var(--strokeWidthThin);
+  --fui-scrollview-bar-size: var(--spacingHorizontalM);
+  --fui-scrollview-bar-slot: calc(
+    var(--fui-scrollview-bar-size) + 2 * var(--fui-scrollview-bar-margin)
   );
-  /* 轨道药丸沿厚度方向展开的起始比例 */
-  --fui-scrollview-track-scale-collapsed: 0.5;
-
-  /* ---- 颜色（语义 token，可在组件外就地覆写） ---- */
-  --fui-scrollview-track-fill: var(--colorNeutralBackground8);
-  --fui-scrollview-thumb-fill: var(--colorNeutralForeground4);
-  --fui-scrollview-step-fill: var(--colorSubtleBackground);
-  --fui-scrollview-step-fill-hover: var(--colorSubtleBackgroundHover);
-  --fui-scrollview-step-fill-pressed: var(--colorSubtleBackgroundPressed);
-
-  /* ---- 动效 ---- */
-  --fui-scrollview-expand-duration: var(--durationFast);
-  --fui-scrollview-enter-curve: var(--curveDecelerateMid);
-  --fui-scrollview-exit-curve: var(--curveAccelerateMin);
+  --fui-scrollview-thumb-travel-inset: var(--fui-scrollview-bar-size);
+  /* 鼠标 Thumb 从 8 到 12，扣除透明描边 ScrollBarThumbStrokeThickness 6。
+     绘制实际填色宽度，水平或垂直外沿到轨道边沿始终为 3px。 */
+  --fui-scrollview-thumb-size: var(--spacingHorizontalSNudge);
+  --fui-scrollview-thumb-size-collapsed: var(--strokeWidthThick);
+  --fui-scrollview-thumb-gap: var(--strokeWidthThicker);
+  /* AcrylicInAppFillColorDefaultBrush 取无合成时的 FallbackColor。
+     Common_themeresources_any.xaml 的 ControlStrongFillColorDefault / TextFillColorSecondary
+     无同值档。用随主题切换的黑白 token 分别还原 114/255、139/255 和 158/255、197/255
+     的不透明度，同一底色 8 位合成后 ΔE = 0。局部颜色变量可由消费方覆盖。 */
+  --fui-scrollview-track-fill: var(--acrylicInAppFillColorDefault);
+  --fui-scrollview-thumb-fill: light-dark(
+    color-mix(in srgb, var(--colorStrokeFocus2) 44.706%, var(--colorTransparentBackground)),
+    color-mix(in srgb, var(--colorStrokeFocus2) 54.51%, var(--colorTransparentBackground))
+  );
+  --fui-scrollview-arrow-active: light-dark(
+    color-mix(in srgb, var(--colorStrokeFocus2) 61.961%, var(--colorTransparentBackground)),
+    color-mix(in srgb, var(--colorStrokeFocus2) 77.255%, var(--colorTransparentBackground))
+  );
+  /* ScrollBarExpandBeginTime / ContractBeginTime；以下 167、83、16ms 与箭头
+     按压比率在 token 表无同值档，可覆写同名 --fui-scrollview-* 局部变量。 */
+  --fui-scrollview-expand-delay: var(--durationSlower);
+  --fui-scrollview-contract-delay: var(--durationUltraSlow);
+  --fui-scrollview-expand-duration: 167ms;
+  --fui-scrollview-opacity-duration: 83ms;
+  --fui-scrollview-press-delay: 16ms;
+  --fui-scrollview-press-scale: 0.875;
+  --fui-scrollview-disabled-opacity: 0.5;
 }
 
-.fui-scrollview:focus-visible {
-  outline: var(--strokeWidthThick) solid var(--colorCompoundBrandStroke);
-  outline-offset: -2px;
-}
-
+/* ScrollView.xaml 的 UseSystemFocusVisuals 由共享 .fui-focus-visual 实现。
+   双层焦点框画在视口外，避免被带 transform 的不透明内容覆盖。 */
 /* ---- ScrollPresenter ---- */
 .fui-scrollview__presenter {
   position: absolute;
@@ -95,222 +93,203 @@
   height: 100%;
 }
 
-/* ---- ScrollBar（overlay 命中区） ----
- * 未显示时不拦截内容交互；显示后由指针进入命中区触发轨道展开。 */
+/* 以下 z-index 仅用于覆盖内容的局部层次，不属于浮层档位。 */
 .fui-scrollview__scrollbar {
   position: absolute;
   z-index: 1;
   pointer-events: none;
-
-  /* 当前生效的展开状态：由 --bars-expanded 覆盖，派生值变化即驱动过渡 */
-  --fui-scrollview-motion-curve: var(--fui-scrollview-exit-curve);
-  --fui-scrollview-thumb-scale: var(--fui-scrollview-thumb-scale-collapsed);
-  --fui-scrollview-track-scale: var(--fui-scrollview-track-scale-collapsed);
+  touch-action: none;
+  user-select: none;
+  --fui-scrollview-delay: var(--fui-scrollview-contract-delay);
+  --fui-scrollview-thickness: var(--fui-scrollview-thumb-size-collapsed);
 }
-
-.fui-scrollview--bars-visible > .fui-scrollview__scrollbar {
+.fui-scrollview__scrollbar--visible:not(.fui-scrollview__scrollbar--panning) {
   pointer-events: auto;
 }
-
-.fui-scrollview--bars-expanded > .fui-scrollview__scrollbar {
-  --fui-scrollview-motion-curve: var(--fui-scrollview-enter-curve);
-  --fui-scrollview-thumb-scale: 1;
-  --fui-scrollview-track-scale: 1;
+/* ScrollBar 的 Disabled 状态将 Root.Opacity 减半。 */
+.fui-scrollview__scrollbar:has(.fui-scrollview__track-button:disabled) {
+  opacity: var(--fui-scrollview-disabled-opacity);
 }
-
+.fui-scrollview__scrollbar--expanded {
+  --fui-scrollview-delay: var(--fui-scrollview-expand-delay);
+  --fui-scrollview-thickness: var(--fui-scrollview-thumb-size);
+}
+.fui-scrollview__scrollbar--pinned,
+.fui-scrollview__scrollbar:not(.fui-scrollview__scrollbar--visible) {
+  --fui-scrollview-delay: 0s;
+}
 .fui-scrollview__scrollbar--vertical {
-  top: 0;
-  right: 0;
-  bottom: 0;
+  inset-block: var(--fui-scrollview-bar-margin);
+  inset-inline-end: var(--fui-scrollview-bar-margin);
   width: var(--fui-scrollview-bar-size);
 }
 .fui-scrollview__scrollbar--horizontal {
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset-inline: var(--fui-scrollview-bar-margin);
+  bottom: var(--fui-scrollview-bar-margin);
   height: var(--fui-scrollview-bar-size);
 }
-
-/* 双轴同时滚动：各自让出角落，避免两条轨道两端的箭头在角落重叠 */
 .fui-scrollview--both-bars > .fui-scrollview__scrollbar--vertical {
-  bottom: var(--fui-scrollview-bar-size);
+  bottom: calc(var(--fui-scrollview-bar-slot) + var(--fui-scrollview-bar-margin));
 }
 .fui-scrollview--both-bars > .fui-scrollview__scrollbar--horizontal {
-  right: var(--fui-scrollview-bar-size);
+  inset-inline-end: calc(var(--fui-scrollview-bar-slot) + var(--fui-scrollview-bar-margin));
+}
+.fui-scrollview__separator {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: 0;
+  width: var(--fui-scrollview-bar-slot);
+  height: var(--fui-scrollview-bar-slot);
+  pointer-events: none;
 }
 
-/* ---- Track（药丸背景 + 两端步进按钮） ---- */
+/* Expanded/Collapsed：轨道和按钮只做透明度变化。收起时鼠标仍能直接点按。 */
 .fui-scrollview__track {
   position: absolute;
   inset: 0;
-  z-index: 1;
   opacity: 0;
-  transition: opacity var(--fui-scrollview-expand-duration) var(--fui-scrollview-motion-curve);
-}
-
-.fui-scrollview--bars-expanded > .fui-scrollview__scrollbar > .fui-scrollview__track {
-  opacity: 1;
-}
-
-/* 药丸背景放在伪元素上：只缩放它，两端箭头不会被压扁 */
-.fui-scrollview__track::before {
-  content: '';
-  position: absolute;
-  inset: 0;
   background: var(--fui-scrollview-track-fill);
   border-radius: var(--borderRadiusCircular);
-  transition: transform var(--fui-scrollview-expand-duration) var(--fui-scrollview-motion-curve);
+  transition: opacity var(--fui-scrollview-opacity-duration) var(--curveLinear)
+    var(--fui-scrollview-delay);
 }
-.fui-scrollview__scrollbar--vertical .fui-scrollview__track::before {
-  transform: scaleX(var(--fui-scrollview-track-scale));
-  transform-origin: right center;
+.fui-scrollview__scrollbar--expanded .fui-scrollview__track {
+  opacity: 1;
 }
-.fui-scrollview__scrollbar--horizontal .fui-scrollview__track::before {
-  transform: scaleY(var(--fui-scrollview-track-scale));
-  transform-origin: center bottom;
-}
-
-/* ---- Track 两端步进按钮 ---- */
 .fui-scrollview__track-button {
   position: absolute;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: var(--fui-scrollview-bar-size);
+  height: var(--fui-scrollview-bar-size);
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--borderRadiusCircular);
-  background: var(--fui-scrollview-step-fill);
+  background: var(--colorTransparentBackground);
   color: var(--fui-scrollview-thumb-fill);
   cursor: default;
-  opacity: 0;
-  /* 轨道收起时不响应命中，避免点到「看不见」的按钮 */
-  pointer-events: none;
-  transition: opacity var(--fui-scrollview-expand-duration) var(--fui-scrollview-motion-curve);
 }
-
-.fui-scrollview--bars-expanded > .fui-scrollview__scrollbar .fui-scrollview__track-button {
-  opacity: 1;
-  pointer-events: auto;
+.fui-scrollview__track-button:enabled:is(:hover, :active) {
+  color: var(--fui-scrollview-arrow-active);
 }
-
-.fui-scrollview__track-button:hover {
-  background: var(--fui-scrollview-step-fill-hover);
+.fui-scrollview__track-button:disabled {
+  color: var(--colorNeutralForegroundDisabled);
 }
-.fui-scrollview__track-button:active {
-  background: var(--fui-scrollview-step-fill-pressed);
-}
-
-.fui-scrollview__scrollbar--vertical .fui-scrollview__track-button {
-  left: 0;
-  right: 0;
-  height: var(--fui-scrollview-bar-size);
-}
+/* ScrollBarVertical/HorizontalDecrease/IncreaseMargin 为外侧 4 的 Padding。 */
 .fui-scrollview__scrollbar--vertical .fui-scrollview__track-button--decrement {
   top: 0;
+  padding-top: var(--spacingVerticalXS);
 }
 .fui-scrollview__scrollbar--vertical .fui-scrollview__track-button--increment {
   bottom: 0;
-}
-
-.fui-scrollview__scrollbar--horizontal .fui-scrollview__track-button {
-  top: 0;
-  bottom: 0;
-  width: var(--fui-scrollview-bar-size);
+  padding-bottom: var(--spacingVerticalXS);
 }
 .fui-scrollview__scrollbar--horizontal .fui-scrollview__track-button--decrement {
   left: 0;
+  padding-left: var(--spacingHorizontalXS);
 }
 .fui-scrollview__scrollbar--horizontal .fui-scrollview__track-button--increment {
   right: 0;
+  padding-right: var(--spacingHorizontalXS);
 }
-
-/* 圆角三角形：填充 + round linejoin 让三个角圆润 */
+/* ScrollBarButtonArrowIconFontSize = 8，SVG 在同尺寸字框内按 viewBox 居中。 */
 .fui-scrollview__track-arrow {
-  width: 8px;
-  height: 5px;
+  width: var(--spacingHorizontalS);
+  height: var(--spacingVerticalS);
   fill: currentColor;
   stroke: currentColor;
-  stroke-width: 1.2;
-  stroke-linecap: round;
+  stroke-width: var(--strokeWidthThin);
   stroke-linejoin: round;
   pointer-events: none;
 }
-
-/* 默认箭头朝上（decrement）；其余方向由旋转得到 */
+.fui-scrollview__track-button:enabled:active .fui-scrollview__track-arrow {
+  scale: var(--fui-scrollview-press-scale);
+  transition: scale 0s var(--fui-scrollview-press-delay);
+}
 .fui-scrollview__scrollbar--vertical
   .fui-scrollview__track-button--increment
   .fui-scrollview__track-arrow {
-  transform: rotate(180deg);
+  rotate: 180deg;
 }
 .fui-scrollview__scrollbar--horizontal
   .fui-scrollview__track-button--decrement
   .fui-scrollview__track-arrow {
-  transform: rotate(-90deg);
+  rotate: -90deg;
 }
 .fui-scrollview__scrollbar--horizontal
   .fui-scrollview__track-button--increment
   .fui-scrollview__track-arrow {
-  transform: rotate(90deg);
+  rotate: 90deg;
 }
 
-/* ---- Thumb（滑块） ----
- * 两端让开步进按钮 band（top / left 内缩）后再定位，因此滚到两端也不会与按钮重叠；
- * 厚度变化由伪元素缩放实现：收起 2px 与展开 6px 的外边缘重合，
- * 展开前后右（下）边缘到边界的距离保持稳定。 */
+/* WinUI 为避免圆角模糊，按 0,0,0,1 直接改变宽度 / 高度。位移另由 JS 更新。
+   透明描边也会让填色沿行程两端各缩进 3px。裁剪只影响绘制，保持滑块布局长度。 */
 .fui-scrollview__thumb {
   position: absolute;
-  z-index: 2;
   opacity: 0;
-  transition: opacity var(--fui-scrollview-expand-duration) var(--curveLinear);
-}
-
-.fui-scrollview--bars-visible > .fui-scrollview__scrollbar .fui-scrollview__thumb {
-  opacity: 1;
-}
-
-/* 交互 / 悬停触发时立即显示（无展开延迟），收起时淡出 */
-.fui-scrollview--bars-immediate > .fui-scrollview__scrollbar .fui-scrollview__thumb {
-  transition-duration: 0s;
-}
-
-.fui-scrollview__thumb::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: var(--fui-scrollview-thumb-fill);
   border-radius: var(--borderRadiusCircular);
-  transition: transform var(--fui-scrollview-expand-duration) var(--fui-scrollview-motion-curve);
+  background: var(--fui-scrollview-thumb-fill);
+  transition-duration:
+    var(--fui-scrollview-opacity-duration), var(--fui-scrollview-expand-duration);
+  transition-delay: 0s, var(--fui-scrollview-delay);
+  transition-timing-function: var(--curveLinear), var(--curveDecelerateMid);
 }
-
+.fui-scrollview__scrollbar--visible .fui-scrollview__thumb {
+  opacity: 1;
+  transition-duration: 0s, var(--fui-scrollview-expand-duration);
+}
 .fui-scrollview__thumb--vertical {
   top: var(--fui-scrollview-thumb-travel-inset);
-  right: var(--fui-scrollview-thumb-gap);
-  width: calc(var(--fui-scrollview-thumb-size) * 1px);
+  inset-inline-end: var(--fui-scrollview-thumb-gap);
+  width: var(--fui-scrollview-thickness);
+  clip-path: inset(var(--fui-scrollview-thumb-gap) 0 round var(--borderRadiusCircular));
+  transition-property: opacity, width;
 }
-.fui-scrollview__thumb--vertical::before {
-  transform: scaleX(var(--fui-scrollview-thumb-scale));
-  transform-origin: right center;
-}
-
 .fui-scrollview__thumb--horizontal {
-  bottom: var(--fui-scrollview-thumb-gap);
   left: var(--fui-scrollview-thumb-travel-inset);
-  height: calc(var(--fui-scrollview-thumb-size) * 1px);
-}
-.fui-scrollview__thumb--horizontal::before {
-  transform: scaleY(var(--fui-scrollview-thumb-scale));
-  transform-origin: center bottom;
+  bottom: var(--fui-scrollview-thumb-gap);
+  height: var(--fui-scrollview-thickness);
+  clip-path: inset(0 var(--fui-scrollview-thumb-gap) round var(--borderRadiusCircular));
+  transition-property: opacity, height;
 }
 
-/* ---- ScrollBarsSeparator（WinUI 中为透明角落） ---- */
-.fui-scrollview__separator {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  z-index: 1;
-  width: var(--fui-scrollview-bar-size);
-  height: var(--fui-scrollview-bar-size);
-  pointer-events: none;
+/* TouchIndicator 隐藏鼠标按钮，PanningThumb 用整轨、2px 宽，距边 2px。 */
+.fui-scrollview__scrollbar--panning {
+  --fui-scrollview-thumb-gap: var(--strokeWidthThick);
+  --fui-scrollview-thumb-travel-inset: 0px;
+}
+.fui-scrollview__scrollbar--panning .fui-scrollview__track {
+  display: none;
+}
+.fui-scrollview__scrollbar--panning .fui-scrollview__thumb {
+  transition-property: opacity;
+  clip-path: none;
+  border-radius: var(--borderRadiusNone);
+}
+
+/* ExpandedWithoutAnimation 保留等待时间，时长归零。 */
+@media (prefers-reduced-motion: reduce) {
+  .fui-scrollview {
+    --fui-scrollview-expand-duration: 0s;
+    --fui-scrollview-opacity-duration: 0s;
+    --fui-scrollview-press-scale: 1;
+  }
+}
+@media (forced-colors: active) {
+  .fui-scrollview__scrollbar {
+    forced-color-adjust: none;
+    --fui-scrollview-track-fill: Canvas;
+    --fui-scrollview-thumb-fill: CanvasText;
+    --fui-scrollview-arrow-active: Highlight;
+  }
+  .fui-scrollview__track {
+    box-shadow: inset 0 0 0 var(--strokeWidthThin) CanvasText;
+  }
+  .fui-scrollview__track-button:disabled {
+    color: GrayText;
+  }
+  .fui-scrollview__thumb:is(:hover, :active) {
+    background: Highlight;
+  }
 }

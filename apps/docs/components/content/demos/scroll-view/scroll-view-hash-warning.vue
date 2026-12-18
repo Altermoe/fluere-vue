@@ -12,7 +12,7 @@
  */
 import { FluereInfoBar } from '@fluere-vue/ui'
 
-const { t } = useDocsI18n()
+const { t, locale } = useDocsI18n()
 </script>
 
 <template>
@@ -20,6 +20,7 @@ const { t } = useDocsI18n()
     <FluereInfoBar
       open
       severity="warning"
+      :locale="locale"
       :title="t('demos.scroll-view.hashWarning.title')"
       :message="t('demos.scroll-view.hashWarning.message')"
     />

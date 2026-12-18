@@ -21,7 +21,8 @@
  */
 import { onMounted, onScopeDispose } from 'vue'
 import type { ScrollViewCore } from './core'
-import type { PanGesture } from './use-pan-gesture'
+import { canStartGesture, claimInput, hasNativeScroller } from './scroll-chain'
+import type { PanGesture, PanSample } from './use-pan-gesture'
 
 /** 触摸输入层暴露给模板 / 测试的对象 */
 interface TouchInput {
@@ -31,60 +32,82 @@ interface TouchInput {
   onTouchCancel: (event: TouchEvent) => void
 }
 
-/** 滚动条命中区类名（与模板 / use-scroll-bars 一致） */
-const BAR_CLASS = 'fui-scrollview__scrollbar'
-
 const useTouchInput = (core: ScrollViewCore, gesture: PanGesture): TouchInput => {
-  const isInputIgnored = (): boolean => {
-    const list = Array.isArray(core.props.ignoredInputKinds)
-      ? core.props.ignoredInputKinds
-      : [core.props.ignoredInputKinds]
-    return list.includes('all') || list.includes('touch')
-  }
-
-  /** 本层已接管的触摸 id（决定是否 preventDefault / 是否驱动状态机） */
   const activeIds = new Set<number>()
-
-  const startedOnBar = (event: TouchEvent): boolean => {
-    const target = event.target
-    return target instanceof Element && target.closest(`.${BAR_CLASS}`) !== null
-  }
+  const pending = new Map<number, { start: PanSample; nativeX: boolean }>()
 
   const onTouchStart = (event: TouchEvent): void => {
-    if (isInputIgnored() || startedOnBar(event)) {
+    if (!canStartGesture(core, event, 'touch')) {
+      return
+    }
+    const nativeX = hasNativeScroller(event.target, core.viewportEl.value, 'horizontal')
+    const nativeY = hasNativeScroller(event.target, core.viewportEl.value, 'vertical')
+    if (
+      (nativeX && nativeY) ||
+      (nativeX && !core.canScrollVertical()) ||
+      (nativeY && !core.canScrollHorizontal())
+    ) {
       return
     }
     for (const touch of Array.from(event.changedTouches)) {
-      if (activeIds.has(touch.identifier)) {
+      const id = touch.identifier
+      if (activeIds.has(id)) {
         continue
       }
-      activeIds.add(touch.identifier)
-      gesture.begin({ id: touch.identifier, x: touch.clientX, y: touch.clientY })
+      const start = { id, x: touch.clientX, y: touch.clientY }
+      if (nativeX || nativeY) {
+        // 横向溢出的代码块仍应允许纵滑页面。先记录起点，不打断动画或阻止原生滑动。
+        pending.set(id, { start: { ...start, time: globalThis.performance.now() }, nativeX })
+        claimInput(event)
+      } else if (gesture.begin(start, 'touch')) {
+        claimInput(event)
+        activeIds.add(id)
+      }
     }
   }
 
   const onTouchMove = (event: TouchEvent): void => {
-    if (activeIds.size === 0) {
+    const samples: PanSample[] = []
+    for (const touch of Array.from(event.changedTouches)) {
+      const { identifier: id, clientX: x, clientY: y } = touch
+      const candidate = pending.get(id)
+      if (candidate) {
+        const { start, nativeX } = candidate
+        const dx = Math.abs(x - start.x)
+        const dy = Math.abs(y - start.y)
+        if (!dx && !dy) {
+          continue
+        }
+        pending.delete(id)
+        const horizontal = dx > dy
+        if (horizontal === nativeX || event.defaultPrevented || !gesture.begin(start, 'touch')) {
+          continue
+        }
+        activeIds.add(id)
+      }
+      if (activeIds.has(id)) {
+        samples.push({ id, x, y })
+      }
+    }
+    if (samples.length === 0) {
       return
     }
-    // 非 passive + preventDefault：独占手势，阻止原生滚动 / 手势接管
     if (event.cancelable) {
       event.preventDefault()
     }
-    for (const touch of Array.from(event.changedTouches)) {
-      if (activeIds.has(touch.identifier)) {
-        gesture.move({ id: touch.identifier, x: touch.clientX, y: touch.clientY })
-      }
-    }
+    // 同一帧内两指都移动时，只按最终的两指间距计算一次，避免中间结果触到缩放边界。
+    gesture.move(samples)
   }
 
-  const endTouches = (event: TouchEvent): void => {
+  const endTouches = (event: TouchEvent, cancelled = false): void => {
     for (const touch of Array.from(event.changedTouches)) {
+      pending.delete(touch.identifier)
       if (activeIds.delete(touch.identifier)) {
-        gesture.end(touch.identifier)
+        gesture.end(touch.identifier, cancelled)
       }
     }
   }
+  const cancelTouches = (event: TouchEvent): void => endTouches(event, true)
 
   let attachedEl: HTMLElement | null = null
 
@@ -97,7 +120,7 @@ const useTouchInput = (core: ScrollViewCore, gesture: PanGesture): TouchInput =>
     viewport.addEventListener('touchstart', onTouchStart, { passive: false })
     viewport.addEventListener('touchmove', onTouchMove, { passive: false })
     viewport.addEventListener('touchend', endTouches)
-    viewport.addEventListener('touchcancel', endTouches)
+    viewport.addEventListener('touchcancel', cancelTouches)
   })
 
   onScopeDispose(() => {
@@ -108,7 +131,7 @@ const useTouchInput = (core: ScrollViewCore, gesture: PanGesture): TouchInput =>
     el.removeEventListener('touchstart', onTouchStart)
     el.removeEventListener('touchmove', onTouchMove)
     el.removeEventListener('touchend', endTouches)
-    el.removeEventListener('touchcancel', endTouches)
+    el.removeEventListener('touchcancel', cancelTouches)
     attachedEl = null
   })
 
@@ -116,7 +139,7 @@ const useTouchInput = (core: ScrollViewCore, gesture: PanGesture): TouchInput =>
     onTouchStart,
     onTouchMove,
     onTouchEnd: endTouches,
-    onTouchCancel: endTouches,
+    onTouchCancel: cancelTouches,
   }
 }
 

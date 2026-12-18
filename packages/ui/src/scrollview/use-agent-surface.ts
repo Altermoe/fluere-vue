@@ -20,9 +20,7 @@
  * 否则动画期间每帧都会触发样式重算。
  *
  * 来源说明：这是 Web 侧的自动化扩展，不对应 WinUI ScrollView 的依赖属性
- * （原生侧同类职责由 UI Automation 的 ScrollPattern 承担）；本地 WinUI 快照
- * （temp/winui-src，winui3/release/2.5.1）未包含滚动控件源码，故不在此断言
- * peer 名称与逐条语义。
+ * （原生侧同类职责由 UI Automation 的 ScrollPattern 承担）。
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
@@ -32,7 +30,6 @@ import type {
   ScrollingAgentScrollDetail,
   ScrollingAgentSettledDetail,
   ScrollingInteractionState,
-  ScrollingScrollOptions,
 } from './types'
 import type { BringIntoViewController } from './use-bring-into-view'
 import type { ScrollApi } from './use-scroll-api'
@@ -88,11 +85,20 @@ const readDetail = <TDetail>(event: Event): TDetail | undefined => {
   return detail && typeof detail === 'object' ? detail : undefined
 }
 
-/** 把命令载荷里的 animationMode 折成程序化 API 的 options */
-const scrollOptions = (
-  detail: ScrollingAgentScrollDetail | undefined,
-): ScrollingScrollOptions | undefined =>
-  detail?.animationMode === undefined ? undefined : { animationMode: detail.animationMode }
+/** 选择器来自页面脚本，错误语法按找不到目标处理，仍返回 settled。 */
+const resolveTarget = (root: HTMLElement | null, detail?: ScrollingAgentBringIntoViewDetail) => {
+  if (detail?.element instanceof HTMLElement) {
+    return detail.element
+  }
+  if (root && typeof detail?.selector === 'string') {
+    try {
+      return root.querySelector<HTMLElement>(detail.selector)
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
 
 /**
  * 只读反射与命令事件共用同一份状态；内容元素 id 不在这里生成 —— 组件用
@@ -169,7 +175,11 @@ const useAgentSurface = (
     settleScheduled = true
     void nextTick(() => {
       settleScheduled = false
-      dispatchSettled()
+      if (core.interactionState.value === 'idle') {
+        dispatchSettled()
+      } else {
+        commandPending = true
+      }
     })
   }
 
@@ -198,44 +208,49 @@ const useAgentSurface = (
 
   /* ---- 入站命令 ---- */
 
-  const onScrollTo = (event: Event): void => {
-    if (!core.props.agentCommands) {
+  // 不拦截 DOM 冒泡，页面仍可监听。嵌套时只让最近的组件执行并回执一次。
+  const accepts = (event: Event): boolean => {
+    const owner =
+      event.target instanceof Element ? event.target.closest('.fui-scrollview') : undefined
+    return core.props.agentCommands && (!owner || owner === rootEl.value)
+  }
+
+  // DOM 命令可省略任一轴，缺省轴即使在两个吸附点之间也要保留原位。
+  const scroll = (event: Event, relative: boolean): void => {
+    if (!accepts(event)) {
       return
     }
     const detail = readDetail<ScrollingAgentScrollDetail>(event)
     const x = toFinite(detail?.x)
     const y = toFinite(detail?.y)
-    if (x !== undefined || y !== undefined) {
-      api.scrollTo(x ?? offsetX.value, y ?? offsetY.value, scrollOptions(detail))
+    if (relative ? Boolean(x || y) : x !== undefined || y !== undefined) {
+      const toX = x === undefined ? offsetX.value : x + (relative ? offsetX.value : 0)
+      const toY = y === undefined ? offsetY.value : y + (relative ? offsetY.value : 0)
+      const snap = detail?.snapPointsMode !== 'ignore'
+      api.scrollTo(
+        snap && x !== undefined ? core.snapX(core.clampX(toX)) : toX,
+        snap && y !== undefined ? core.snapY(core.clampY(toY)) : toY,
+        { animationMode: detail?.animationMode, snapPointsMode: 'ignore' },
+      )
     }
     finishCommand()
   }
-
-  const onScrollBy = (event: Event): void => {
-    if (!core.props.agentCommands) {
-      return
-    }
-    const detail = readDetail<ScrollingAgentScrollDetail>(event)
-    const x = toFinite(detail?.x) ?? 0
-    const y = toFinite(detail?.y) ?? 0
-    if (x !== 0 || y !== 0) {
-      api.scrollBy(x, y, scrollOptions(detail))
-    }
-    finishCommand()
-  }
+  const onScrollTo = (event: Event): void => scroll(event, false)
+  const onScrollBy = (event: Event): void => scroll(event, true)
 
   const onBringIntoView = (event: Event): void => {
-    if (!core.props.agentCommands) {
+    if (!accepts(event)) {
       return
     }
     const detail = readDetail<ScrollingAgentBringIntoViewDetail>(event)
-    let target: HTMLElement | null = detail?.element ?? null
-    if (!target && detail?.selector) {
-      target = rootEl.value?.querySelector<HTMLElement>(detail.selector) ?? null
-    }
+    const target = resolveTarget(rootEl.value, detail)
     // 只接受内容区内的元素：区域外的元素没有「滚入本视口」的目标可言
     if (target && contentEl.value?.contains(target)) {
-      bringIntoView.bringIntoView(target, { margin: toFinite(detail?.margin) ?? 0 })
+      bringIntoView.bringIntoView(target, {
+        animationMode: detail?.animationMode,
+        snapPointsMode: detail?.snapPointsMode,
+        margin: toFinite(detail?.margin) ?? 0,
+      })
     }
     finishCommand()
   }

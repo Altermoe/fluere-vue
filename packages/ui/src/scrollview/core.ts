@@ -10,11 +10,16 @@
  * 结构性的 0/1 字面量（偏移边界、初始缩放）与 Vector2 风格的 { x, y }
  * 分量名属 API 对齐需要；模板引用以 null 初始化，强行套用结构风格规则会损害可读性。
  */
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import type { ComputedRef, Ref, ShallowRef } from 'vue'
 import { INITIAL_ZOOM_FACTOR, MIN_OFFSET } from './constants'
 import type { ScrollViewEvents } from './events'
-import type { ResolvedScrollViewProps, ScrollingInteractionState } from './types'
+import { snapOffset, snapZoomFactor } from './snap-points'
+import type {
+  ResolvedScrollViewProps,
+  ScrollingInteractionState,
+  ScrollingScrollMode,
+} from './types'
 
 /** ScrollView 拆分层共享的核心对象 */
 interface ScrollViewCore {
@@ -48,12 +53,21 @@ interface ScrollViewCore {
   maxOffsetY: ComputedRef<number>
   scrollableWidth: ComputedRef<number>
   scrollableHeight: ComputedRef<number>
+  computedHorizontalScrollMode: ComputedRef<'enabled' | 'disabled'>
+  computedVerticalScrollMode: ComputedRef<'enabled' | 'disabled'>
   computedHBarVisible: ComputedRef<boolean>
   computedVBarVisible: ComputedRef<boolean>
   contentOrientationClass: ComputedRef<string>
   rootStyle: ComputedRef<{ background: string } | undefined>
 
   /* 基础操作 */
+  isRtl: () => boolean
+  hasSnapPoints: () => boolean
+  /** 离散方向输入传入起点，避免步长过短时吸回原位。 */
+  snapX: (value: number, from?: number) => number
+  snapY: (value: number, from?: number) => number
+  snapZoom: (value: number, from?: number) => number
+  clampZoom: (value: number) => number
   clampX: (value: number) => number
   clampY: (value: number) => number
   canScrollHorizontal: () => boolean
@@ -66,6 +80,7 @@ interface ScrollViewCore {
 
   /* 工具 */
   nextId: () => number
+  lastId: () => number
   scaleAboutCenter: (from: number, center: number, ratio: number) => number
 }
 
@@ -89,7 +104,19 @@ const createScrollViewCore = (
 
   const offsetX = ref(MIN_OFFSET)
   const offsetY = ref(MIN_OFFSET)
-  const zoomFactor = ref(INITIAL_ZOOM_FACTOR)
+  // ScrollPresenter::SetupInteractionTrackerBoundaries。避免零倍率导致坐标转换除零。
+  const minZoom = computed(() =>
+    Number.isFinite(props.minZoomFactor) && props.minZoomFactor > 0 ? props.minZoomFactor : 0.1,
+  )
+  const maxZoom = computed(() =>
+    Math.max(minZoom.value, Number.isFinite(props.maxZoomFactor) ? props.maxZoomFactor : 10),
+  )
+  const clampZoom = (value: number): number =>
+    Math.min(
+      Math.max(Number.isNaN(value) ? INITIAL_ZOOM_FACTOR : value, minZoom.value),
+      maxZoom.value,
+    )
+  const zoomFactor = ref(clampZoom(INITIAL_ZOOM_FACTOR))
   const extentWidth = ref(MIN_OFFSET)
   const extentHeight = ref(MIN_OFFSET)
   const viewportWidth = ref(MIN_OFFSET)
@@ -110,11 +137,46 @@ const createScrollViewCore = (
 
   const clampY = (value: number): number => Math.min(Math.max(value, MIN_OFFSET), maxOffsetY.value)
 
-  const canScrollHorizontal = (): boolean =>
-    props.horizontalScrollMode !== 'disabled' && scrollableWidth.value > 0
+  const snapX = (value: number, from?: number): number =>
+    snapOffset(
+      value,
+      props.horizontalSnapPoints,
+      viewportWidth.value,
+      zoomFactor.value,
+      maxOffsetX.value,
+      from,
+    )
+  const snapY = (value: number, from?: number): number =>
+    snapOffset(
+      value,
+      props.verticalSnapPoints,
+      viewportHeight.value,
+      zoomFactor.value,
+      maxOffsetY.value,
+      from,
+    )
+  const snapZoom = (value: number, from?: number): number =>
+    snapZoomFactor(value, props.zoomSnapPoints, minZoom.value, maxZoom.value, from)
+  const hasSnapPoints = (): boolean =>
+    Boolean(
+      props.horizontalSnapPoints.length ||
+      props.verticalSnapPoints.length ||
+      props.zoomSnapPoints.length,
+    )
 
+  // ScrollPresenter.cpp 的 Auto 在启用缩放时保持两轴可用。输入仍需检查实际余量。
+  const resolveMode = (mode: ScrollingScrollMode, distance: number): 'enabled' | 'disabled' =>
+    mode === 'auto' ? (props.zoomMode === 'enabled' || distance > 0 ? 'enabled' : 'disabled') : mode
+  const computedHorizontalScrollMode = computed(() =>
+    resolveMode(props.horizontalScrollMode, scrollableWidth.value),
+  )
+  const computedVerticalScrollMode = computed(() =>
+    resolveMode(props.verticalScrollMode, scrollableHeight.value),
+  )
+  const canScrollHorizontal = (): boolean =>
+    computedHorizontalScrollMode.value === 'enabled' && scrollableWidth.value > 0
   const canScrollVertical = (): boolean =>
-    props.verticalScrollMode !== 'disabled' && scrollableHeight.value > 0
+    computedVerticalScrollMode.value === 'enabled' && scrollableHeight.value > 0
 
   const computedHBarVisible = computed(() => {
     const visibility = props.horizontalScrollBarVisibility
@@ -124,7 +186,7 @@ const createScrollViewCore = (
     if (visibility === 'visible') {
       return true
     }
-    return scrollableWidth.value > 0
+    return canScrollHorizontal()
   })
 
   const computedVBarVisible = computed(() => {
@@ -135,7 +197,7 @@ const createScrollViewCore = (
     if (visibility === 'visible') {
       return true
     }
-    return scrollableHeight.value > 0
+    return canScrollVertical()
   })
 
   const contentOrientationClass = computed(
@@ -145,18 +207,41 @@ const createScrollViewCore = (
     props.background ? { background: props.background } : undefined,
   )
 
-  /** 应用当前视图到内容元素（拇指位置由 useScrollBars 的 watchEffect 响应式更新）。
-   *
-   * offsetX/offsetY 采用「内容坐标」约定（对齐 WinUI HorizontalOffset /
-   * VerticalOffset）：它们是视口原点在内容空间的坐标，offset 增大表示看到
-   * 更靠右 / 更靠下的内容，因此内容元素需沿负方向平移。
-   */
+  // RTL 内容在布局阶段已经靠右，逻辑偏移从右缘起算，正值向右平移。
+  // 方向只在挂载或 dir 变化时测量，避免逐帧读样式触发同步布局。
+  const rtl = ref(false)
+  const isRtl = (): boolean => rtl.value
   const applyView = (): void => {
     const content = contentEl.value
     if (content) {
-      content.style.transform = `translate3d(${-offsetX.value}px, ${-offsetY.value}px, 0) scale(${zoomFactor.value})`
+      const translateX = isRtl() ? offsetX.value : -offsetX.value
+      content.style.transformOrigin = isRtl() ? '100% 0' : '0 0'
+      content.style.transform = `translate3d(${translateX}px, ${-offsetY.value}px, 0) scale(${zoomFactor.value})`
     }
   }
+  watch(
+    rootEl,
+    (root, _, cleanup) => {
+      const owner = root?.ownerDocument?.defaultView
+      if (!owner || !root) {
+        return
+      }
+      const syncDirection = (): void => {
+        const direction = owner.getComputedStyle(root).direction
+        rtl.value = (direction || root.closest('[dir]')?.getAttribute('dir')) === 'rtl'
+        applyView()
+      }
+      syncDirection()
+      const observer = new owner.MutationObserver(syncDirection)
+      let node: HTMLElement | null = root
+      while (node) {
+        observer.observe(node, { attributes: true, attributeFilter: ['dir'] })
+        node = node.parentElement
+      }
+      cleanup(() => observer.disconnect())
+    },
+    { flush: 'post' },
+  )
 
   const commitView = (): void => {
     applyView()
@@ -209,6 +294,14 @@ const createScrollViewCore = (
     maxOffsetY,
     scrollableWidth,
     scrollableHeight,
+    isRtl,
+    snapX,
+    snapY,
+    snapZoom,
+    hasSnapPoints,
+    clampZoom,
+    computedHorizontalScrollMode,
+    computedVerticalScrollMode,
     computedHBarVisible,
     computedVBarVisible,
     contentOrientationClass,
@@ -223,6 +316,7 @@ const createScrollViewCore = (
     emitScrollCompleted,
     emitZoomCompleted,
     nextId,
+    lastId: () => nextCorrelationId - 1,
     scaleAboutCenter,
   }
 }

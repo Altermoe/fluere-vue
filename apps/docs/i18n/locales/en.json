@@ -660,42 +660,51 @@
       "agent": {
         "label": "Log list",
         "labelRow": "Row {index}",
-        "buttonScrollBy": "Simulate Agent: scroll down {step}px",
-        "buttonBringIntoView": "Simulate Agent: scroll row {row} into view",
-        "buttonScrollToTop": "Simulate Agent: back to top",
+        "buttonScrollBy": "Scroll down {step} px",
+        "buttonBringIntoView": "Show row {row}",
+        "buttonScrollToTop": "Back to top",
         "readout": "(reading data-*)"
       },
       "api": {
-        "buttonScrollDown": "Scroll down 120px",
-        "buttonScrollUp": "Scroll up 120px",
+        "buttonScrollDown": "Scroll down 120 px",
+        "buttonScrollUp": "Scroll up 120 px",
         "buttonTop": "Back to top",
         "buttonZoomIn": "Zoom in",
         "buttonZoomOut": "Zoom out",
-        "readout": "(shown after interaction)"
+        "readout": "Measuring the viewport…"
       },
       "barVisibility": {
-        "labelAuto": "auto (default, overlay)",
+        "labelAuto": "auto (fades when idle)",
         "labelVisible": "visible (always shown)",
         "labelHidden": "hidden (still scrollable)"
       },
+      "controller": {
+        "label": "Vertical scroll position"
+      },
       "hashWarning": {
-        "title": "Section heading hash anchors are unavailable",
-        "message": "The page body scrolls in a ScrollView driven by transform offsets, so native hash anchors (#…) do not work and a section heading link cannot jump to its position. This issue is not fixed for now; the h2 headings have been changed to plain text."
+        "title": "Links to headings are unavailable",
+        "message": "This page uses ScrollView to move the content. Browser fragment links cannot scroll to a section, so headings appear as plain text."
       },
       "horizontal": {
         "label": "Card {index}"
       },
       "nested": {
-        "labelOuter": "Outer content {index} · the wheel scrolls the outer view only when the pointer is here",
-        "labelInnerA": "Inner A · row {index} (the outer view stays still at the end)",
-        "labelInnerB": "Inner B · row {index} (the outer view stays still at the end)",
+        "labelOuter": "Outer view · row {index}",
+        "labelInnerA": "Inner A · auto · row {index}",
+        "labelInnerB": "Inner B · always · row {index}",
         "labelOuterTail": "Outer tail content {index}"
       },
+      "snap": {
+        "row": "Row {index} · {offset} px",
+        "snap": "Snap from {target} px",
+        "ignore": "Go to {target} px without snapping",
+        "offset": "Vertical offset {offset} px"
+      },
       "vertical": {
-        "label": "Row {index} — native Windows 11 scrolling experience"
+        "label": "Row {index}"
       },
       "zoom": {
-        "label": "Ctrl + wheel to zoom"
+        "label": "Hold Ctrl or ⌘ and scroll to zoom"
       }
     },
     "slider": {

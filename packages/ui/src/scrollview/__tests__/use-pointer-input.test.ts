@@ -137,7 +137,7 @@ describe('usePointerInput · 输入种类隔离', () => {
 })
 
 describe('usePointerInput · 捏合（两笔）', () => {
-  it('以两笔中点为缩放中心原地缩放，抬笔后结束', () => {
+  it('随两笔中点移动缩放，抬笔后结束', () => {
     const clock = installRafClock()
     const { core, pointer, dispose } = makeHarness({ zoomMode: 'enabled' })
     core.extentWidth.value = 2000
@@ -153,15 +153,67 @@ describe('usePointerInput · 捏合（两笔）', () => {
 
     pointer.onPointerMove(penMove(2, 150, 70)) // 距离翻倍 → zoom 2
     expect(core.zoomFactor.value).toBeCloseTo(2, 5)
-    // 中点所在内容坐标不变（原地缩放）
-    const pX = (core.offsetX.value + cx) / core.zoomFactor.value
-    const pY = (core.offsetY.value + cy) / core.zoomFactor.value
+    // 首帧中点 (75,55) 处的内容随两指移动到新中点 (100,60)
+    const pX = (core.offsetX.value + 100) / core.zoomFactor.value
+    const pY = (core.offsetY.value + 60) / core.zoomFactor.value
     expect(pX).toBeCloseTo(cx, 5)
     expect(pY).toBeCloseTo(cy, 5)
 
     pointer.onPointerUp(penUp(1)) // 只剩一笔 → 结束捏合
     expect(core.interactionState.value).toBe('idle')
     clock.dispose()
+    dispose()
+  })
+})
+
+describe('笔输入 · 归属和锁轴', () => {
+  it('嵌套时只捕获一次。抵达边界后父层接收剩余量，捕获丢失时不追加惯性', () => {
+    const outer = makeHarness()
+    const inner = makeHarness()
+    const root = document.createElement('div')
+    const nested = document.createElement('div')
+    root.append(nested)
+    outer.core.setElement('rootEl', root)
+    inner.core.setElement('rootEl', nested)
+    const outerViewport = makeViewport()
+    for (const node of [outer, inner]) {
+      node.core.extentHeight.value = 1000
+      node.core.viewportHeight.value = 200
+      node.core.setElement('viewportEl', node === outer ? outerViewport : makeViewport())
+    }
+    inner.core.offsetY.value = 790
+    const down = penDown(1, 50, 100)
+    inner.pointer.onPointerDown(down)
+    outer.pointer.onPointerDown(down)
+    expect(outerViewport.setPointerCapture).not.toHaveBeenCalled()
+    const move = penMove(1, 50, 60)
+    inner.pointer.onPointerMove(move)
+    outer.pointer.onPointerMove(move)
+    expect(inner.core.offsetY.value).toBe(800)
+    expect(outer.core.offsetY.value).toBe(30)
+    inner.pointer.onPointerUp({ ...penUp(1), type: 'lostpointercapture' } as PointerEvent)
+    expect(inner.core.interactionState.value).toBe('idle')
+    expect(outer.core.interactionState.value).toBe('idle')
+    inner.dispose()
+    outer.dispose()
+  })
+  it.each([
+    { x: 60, y: 80, expectedX: 40, expectedY: 0 },
+    { x: 80, y: 60, expectedX: 20, expectedY: 40 },
+  ])('只启用水平导轨时，拖到 ($x,$y) 按主轴决定是否锁定', ({ x, y, expectedX, expectedY }) => {
+    const { core, pointer, dispose } = makeHarness({
+      horizontalScrollRailMode: 'enabled',
+      verticalScrollRailMode: 'disabled',
+    })
+    core.extentWidth.value = 1000
+    core.viewportWidth.value = 300
+    core.extentHeight.value = 1000
+    core.viewportHeight.value = 200
+    core.setElement('viewportEl', makeViewport())
+    pointer.onPointerDown(penDown(1, 100, 100))
+    pointer.onPointerMove(penMove(1, x, y))
+    expect(core.offsetX.value).toBe(expectedX)
+    expect(core.offsetY.value).toBe(expectedY)
     dispose()
   })
 })

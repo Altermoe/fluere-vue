@@ -1,94 +1,126 @@
 /**
- * 锚点（Anchor）逻辑：对齐 ScrollView 的 anchor 相关 API。
- *
- * 内容变化后维持锚点元素在视口内的位置不变；候选来自显式注册
- * （registerAnchorCandidate）与 [data-can-scroll-anchor] 标记两种来源。
+ * 对照 WinUI 3 winui3/release/2.7.1-experimental（b237d09）
+ * src/controls/dev/ScrollPresenter/ScrollPresenterAnchoring.cpp：
+ * IsAnchoring 区分边缘和元素，ProcessAnchorCandidate 只比较视口内候选的边界距离，
+ * ComputeAnchorPoint 用同一比例定位元素和视口内的点。
  */
-/* oxlint-disable max-statements, no-ternary, no-magic-numbers, id-length --
- * 锚点逻辑属于 FluereScrollView 的复杂交互流程（对齐 WinUI 3 ScrollView）：
- * 结构性的 0 字面量（空候选判断）与 Vector2 风格的 { x, y } 分量名属
- * API 对齐需要，强行套用结构风格规则会把选择流程拆成碎片。
- */
-import { HALF } from './constants'
+import { ref, watch } from 'vue'
 import type { ScrollViewCore } from './core'
 import type { ScrollingAnchorRequestedEventArgs } from './types'
 
-/** 锚点层暴露给其他模块 / 外部 API 的对象 */
+interface Offsets {
+  x: number
+  y: number
+}
+
 interface AnchorController {
-  /** 是否启用了任意轴向锚定 */
   anchorEnabled: () => boolean
   registerAnchorCandidate: (element: HTMLElement) => void
   unregisterAnchorCandidate: (element: HTMLElement) => void
-  /** 基于当前锚点比例选择锚点元素 */
   selectAnchor: () => void
-  /** 内容变化后维持锚点元素位置不变 */
-  reAnchor: () => void
+  invalidateMarkers: () => void
+  /** 布局变更前的可滚动上限用于判定是否贴边。返回视图是否已更新。 */
+  reAnchor: (previousMax?: Offsets) => boolean
 }
 
-interface AnchorRef {
+interface AnchorRef extends Offsets {
   el: HTMLElement
-  screenX?: number
-  screenY?: number
+  zoom: number
+  rtl: boolean
+}
+
+// ScrollPresenterAnchoring.cpp 的 c_edgeDetectionTolerance，单位为逻辑像素。
+const EDGE_TOLERANCE = 0.1
+const validRatio = (ratio: number): boolean => ratio >= 0 && ratio <= 1
+const anchorMode = (ratio: number, offset: number, max: number) => {
+  if (!validRatio(ratio) || (ratio === 0 && offset < EDGE_TOLERANCE)) {
+    return 'none'
+  }
+  if (ratio === 1 && max - offset < EDGE_TOLERANCE) {
+    return 'end'
+  }
+  return 'element'
 }
 
 const useAnchor = (core: ScrollViewCore): AnchorController => {
-  const { contentEl, viewportEl, offsetX, offsetY, zoomFactor, clampX, clampY, events } = core
-
-  const anchorCandidatesSet = new Set<HTMLElement>()
+  const { contentEl, viewportEl, offsetX, offsetY, zoomFactor, interactionState, props } = core
+  const registered = new Set<HTMLElement>()
+  const registrationVersion = ref(0)
+  let markers: HTMLElement[] | undefined = undefined
   let anchorRef: AnchorRef | undefined = undefined
 
   const anchorEnabled = (): boolean =>
-    !Number.isNaN(core.props.horizontalAnchorRatio) || !Number.isNaN(core.props.verticalAnchorRatio)
+    validRatio(props.horizontalAnchorRatio) || validRatio(props.verticalAnchorRatio)
 
   const registerAnchorCandidate = (element: HTMLElement): void => {
-    anchorCandidatesSet.add(element)
+    if (!registered.has(element)) {
+      registered.add(element)
+      registrationVersion.value += 1
+    }
   }
 
   const unregisterAnchorCandidate = (element: HTMLElement): void => {
-    anchorCandidatesSet.delete(element)
-    if (anchorRef && anchorRef.el === element) {
-      anchorRef = undefined
+    if (registered.delete(element)) {
+      registrationVersion.value += 1
     }
+    if (anchorRef?.el === element) {
+      anchorRef = undefined
+      core.currentAnchor.value = undefined
+    }
+  }
+
+  const invalidateMarkers = (): void => {
+    markers = undefined
   }
 
   const collectCandidates = (): HTMLElement[] => {
-    const candidates = new Set<HTMLElement>(anchorCandidatesSet)
-    const content = contentEl.value
-    if (content) {
-      content.querySelectorAll<HTMLElement>('[data-can-scroll-anchor]').forEach((element) => {
-        const marker = element.dataset.canScrollAnchor
-        if (marker === 'true' || marker === '') {
-          candidates.add(element)
-        }
-      })
+    if (!markers && contentEl.value) {
+      markers = [
+        ...contentEl.value.querySelectorAll<HTMLElement>(
+          '[data-can-scroll-anchor="true"], [data-can-scroll-anchor=""]',
+        ),
+      ]
     }
-    return [...candidates]
+    return [...new Set([...registered, ...(markers ?? [])])]
   }
 
-  const pickAnchorFromCandidates = (candidates: HTMLElement[]): HTMLElement | undefined => {
-    const viewport = viewportEl.value
-    if (!viewport || candidates.length === 0) {
+  const boundsOf = (element: HTMLElement): DOMRect | undefined => {
+    if (
+      element.hidden ||
+      (contentEl.value ? !contentEl.value.contains(element) : element.isConnected === false)
+    ) {
       return undefined
     }
-    const viewportRect = viewport.getBoundingClientRect()
-    const anchorX = core.props.horizontalAnchorRatio
-    const anchorY = core.props.verticalAnchorRatio
+    const rect = element.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0 ? rect : undefined
+  }
+
+  const pickAnchor = (candidates: HTMLElement[], viewport: DOMRect): HTMLElement | undefined => {
+    const ratioX = props.horizontalAnchorRatio
+    const ratioY = props.verticalAnchorRatio
+    const pointX = viewport.left + (core.isRtl() ? 1 - ratioX : ratioX) * viewport.width
+    const pointY = viewport.top + ratioY * viewport.height
     let best: HTMLElement | undefined = undefined
     let bestDistance = Number.POSITIVE_INFINITY
     for (const candidate of candidates) {
-      const rect = candidate.getBoundingClientRect()
+      const rect = boundsOf(candidate)
+      if (
+        !rect ||
+        rect.bottom <= viewport.top ||
+        rect.top >= viewport.bottom ||
+        rect.right <= viewport.left ||
+        rect.left >= viewport.right
+      ) {
+        continue
+      }
       let distance = 0
-      if (!Number.isNaN(anchorX)) {
-        distance += Math.abs(
-          rect.left + rect.width * HALF - (viewportRect.left + anchorX * viewportRect.width),
-        )
+      if (validRatio(ratioX)) {
+        distance += (rect.left - pointX) ** 2 + (rect.right - pointX) ** 2
       }
-      if (!Number.isNaN(anchorY)) {
-        distance += Math.abs(
-          rect.top + rect.height * HALF - (viewportRect.top + anchorY * viewportRect.height),
-        )
+      if (validRatio(ratioY)) {
+        distance += (rect.top - pointY) ** 2 + (rect.bottom - pointY) ** 2
       }
-      if (distance < bestDistance) {
+      if (distance <= bestDistance) {
         bestDistance = distance
         best = candidate
       }
@@ -96,82 +128,126 @@ const useAnchor = (core: ScrollViewCore): AnchorController => {
     return best
   }
 
-  const selectAnchor = (): void => {
-    if (!anchorEnabled() || !viewportEl.value) {
-      core.currentAnchor.value = undefined
-      anchorRef = undefined
-      return
+  // 浏览器在布局后通知。以内容原点记录锚点，消除用户滚动产生的 transform，
+  // 再减去视口内对应的点。只补偿两次布局之间的差，不把视图拖回旧偏移。
+  const snapshot = (el: HTMLElement): AnchorRef | undefined => {
+    const rect = boundsOf(el)
+    const viewport = viewportEl.value
+    if (!rect || !viewport) {
+      return undefined
     }
-    const args: ScrollingAnchorRequestedEventArgs = {
-      anchorCandidates: collectCandidates(),
-      anchorElement: undefined,
-    }
-    events.anchorRequested(args)
-    const explicit = args.anchorElement
-    const anchor = explicit ?? pickAnchorFromCandidates(args.anchorCandidates)
-    core.currentAnchor.value = anchor
-    if (!anchor) {
-      anchorRef = undefined
-      return
-    }
-    const viewportRect = viewportEl.value!.getBoundingClientRect()
-    const elementRect = anchor.getBoundingClientRect()
-    anchorRef = {
-      el: anchor,
-      screenX: Number.isNaN(core.props.horizontalAnchorRatio)
-        ? undefined
-        : elementRect.left - viewportRect.left,
-      screenY: Number.isNaN(core.props.verticalAnchorRatio)
-        ? undefined
-        : elementRect.top - viewportRect.top,
+    const content = contentEl.value?.getBoundingClientRect()
+    const view = viewport.getBoundingClientRect()
+    const origin = content ?? view
+    // DOMRect 包含外层 ScrollView 的缩放，偏移使用本级视口像素。保留本级 zoom。
+    const scaleX =
+      view.width > 0 && viewport.clientWidth > 0 ? viewport.clientWidth / view.width : 1
+    const scaleY =
+      view.height > 0 && viewport.clientHeight > 0 ? viewport.clientHeight / view.height : 1
+    const rtl = core.isRtl()
+    const zoom = zoomFactor.value
+    // RTL transform-origin 是右上角，子元素可从右向左溢出内容盒。
+    const inline =
+      (rtl ? origin.right - rect.right : rect.left - origin.left) * scaleX +
+      (content ? 0 : offsetX.value)
+    const block = (rect.top - origin.top) * scaleY + (content ? 0 : offsetY.value)
+    return {
+      el,
+      rtl,
+      zoom,
+      x: inline + props.horizontalAnchorRatio * (rect.width * scaleX - core.viewportWidth.value),
+      y: block + props.verticalAnchorRatio * (rect.height * scaleY - core.viewportHeight.value),
     }
   }
 
-  /** 内容变化后，维持锚点元素在视口内的位置不变 */
-  const reAnchor = (): void => {
-    if (!anchorRef) {
-      selectAnchor()
-      return
-    }
+  const selectAnchor = (): void => {
     const viewport = viewportEl.value
-    const anchorElement = anchorRef.el
-    if (!viewport || !anchorElement.isConnected) {
-      anchorRef = undefined
-      selectAnchor()
-      return
-    }
-    const viewportRect = viewport.getBoundingClientRect()
-    const elementRect = anchorElement.getBoundingClientRect()
-    let changed = false
-    if (anchorRef.screenY !== undefined && !Number.isNaN(core.props.verticalAnchorRatio)) {
-      // 内容坐标约定：元素屏幕位置 = contentCoord * zoom - offset，
-      // 维持锚点元素屏幕位置不变即 target = contentCoord * zoom - screenY
-      const contentY = (elementRect.top - viewportRect.top + offsetY.value) / zoomFactor.value
-      const target = clampY(zoomFactor.value * contentY - anchorRef.screenY)
-      if (target !== offsetY.value) {
-        offsetY.value = target
-        changed = true
+    anchorRef = undefined
+    if (
+      viewport &&
+      anchorEnabled() &&
+      interactionState.value !== 'animation' &&
+      (anchorMode(props.horizontalAnchorRatio, offsetX.value, core.maxOffsetX.value) ===
+        'element' ||
+        anchorMode(props.verticalAnchorRatio, offsetY.value, core.maxOffsetY.value) === 'element')
+    ) {
+      const args: ScrollingAnchorRequestedEventArgs = {
+        anchorCandidates: collectCandidates(),
+        anchorElement: undefined,
+      }
+      core.events.anchorRequested(args)
+      const anchor =
+        args.anchorElement ??
+        (args.anchorCandidates.length
+          ? pickAnchor(args.anchorCandidates, viewport.getBoundingClientRect())
+          : undefined)
+      if (anchor) {
+        anchorRef = snapshot(anchor)
       }
     }
-    if (anchorRef.screenX !== undefined && !Number.isNaN(core.props.horizontalAnchorRatio)) {
-      const contentX = (elementRect.left - viewportRect.left + offsetX.value) / zoomFactor.value
-      const target = clampX(zoomFactor.value * contentX - anchorRef.screenX)
-      if (target !== offsetX.value) {
-        offsetX.value = target
-        changed = true
-      }
-    }
-    if (changed) {
-      core.applyView()
-      events.viewChanged()
-    }
+    core.currentAnchor.value = anchorRef?.el
   }
+
+  const reAnchor = (
+    previousMax = { x: core.maxOffsetX.value, y: core.maxOffsetY.value },
+  ): boolean => {
+    const prev = anchorRef
+    const compensate = interactionState.value !== 'animation'
+    const next = compensate && prev ? snapshot(prev.el) : undefined
+    const match = prev && next && next.zoom === prev.zoom && next.rtl === prev.rtl
+    // 两次同步测量之间也可能没有 Vue 刷新，不能重复应用同一个布局差值。
+    anchorRef = next
+    const modeX = anchorMode(props.horizontalAnchorRatio, offsetX.value, previousMax.x)
+    const modeY = anchorMode(props.verticalAnchorRatio, offsetY.value, previousMax.y)
+    let x = offsetX.value
+    let y = offsetY.value
+    if (compensate && modeX === 'end') {
+      x = core.maxOffsetX.value
+    } else if (compensate && modeX === 'element' && match && Number.isFinite(prev.x)) {
+      x += next.x - prev.x
+    }
+    if (compensate && modeY === 'end') {
+      y = core.maxOffsetY.value
+    } else if (compensate && modeY === 'element' && match && Number.isFinite(prev.y)) {
+      y += next.y - prev.y
+    }
+    x = core.clampX(x)
+    y = core.clampY(y)
+    if (x === offsetX.value && y === offsetY.value) {
+      return false
+    }
+    offsetX.value = x
+    offsetY.value = y
+    core.commitView()
+    return true
+  }
+
+  // 同一批注册只做一次候选选择。连续手势、惯性及动画不逐帧遍历整棵内容树。
+  watch(
+    [
+      offsetX,
+      offsetY,
+      zoomFactor,
+      interactionState,
+      registrationVersion,
+      () => core.isRtl(),
+      () => props.horizontalAnchorRatio,
+      () => props.verticalAnchorRatio,
+    ],
+    () => {
+      if (interactionState.value === 'idle') {
+        selectAnchor()
+      }
+    },
+    { flush: 'post' },
+  )
 
   return {
     anchorEnabled,
     registerAnchorCandidate,
     unregisterAnchorCandidate,
     selectAnchor,
+    invalidateMarkers,
     reAnchor,
   }
 }

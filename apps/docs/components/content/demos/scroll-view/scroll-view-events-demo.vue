@@ -1,38 +1,64 @@
 <script setup lang="ts">
-import { FluereScrollView } from '@fluere-vue/ui'
+import { FluereButton, FluereScrollView } from '@fluere-vue/ui'
+import type { ScrollingScrollAnimationStartingEventArgs } from '@fluere-vue/ui'
 import { ref } from 'vue'
 
-/* 演示常量（避免 lint no-magic-numbers） */
-const BAR_ROW_COUNT = 12
+const { t, locale } = useDocsI18n()
+const sv = ref<InstanceType<typeof FluereScrollView>>()
+const ROW_COUNT = 12
 const EVENT_LOG_MAX = 5
-const EVENT_LOG_START = 0
+const SCROLL_STEP = 120
+const ANIMATION_DURATION = 480
 
-/* 事件计数 */
+// 每帧触发的同名事件只显示一次，保留动画的开始和结束记录。
 const eventLog = ref<string[]>([])
 const logEvent = (tag: string): void => {
-  eventLog.value = [tag, ...eventLog.value].slice(EVENT_LOG_START, EVENT_LOG_MAX)
+  if (eventLog.value[0] !== tag) {
+    eventLog.value = [tag, ...eventLog.value].slice(0, EVENT_LOG_MAX)
+  }
+}
+const customizeScroll = (args: ScrollingScrollAnimationStartingEventArgs): void => {
+  args.duration = ANIMATION_DURATION
+  logEvent(`scroll-animation-starting #${args.correlationId} · ${args.duration} ms`)
 }
 </script>
 
 <template>
-  <div>
-    <div class="h-40">
-      <FluereScrollView
-        class="h-full"
-        @view-changed="logEvent('view-changed')"
-        @state-changed="logEvent(`state → ${$event}`)"
-        @scroll-completed="logEvent(`scroll-completed #${$event.correlationId}`)"
-      >
-        <div class="space-y-fluent-s p-fluent-m">
-          <div
-            v-for="index in BAR_ROW_COUNT"
-            :key="index"
-            class="h-8 rounded-fluent-md bg-colorNeutralBackground2 border border-colorNeutralStroke2"
-          />
+  <div class="flex flex-col gap-fluent-m">
+    <FluereScrollView
+      ref="sv"
+      class="h-40"
+      :locale="locale"
+      @scroll-animation-starting="customizeScroll"
+      @view-changed="logEvent('view-changed')"
+      @state-changed="logEvent(`state → ${$event}`)"
+      @scroll-completed="logEvent(`scroll-completed #${$event.correlationId}`)"
+    >
+      <div class="space-y-fluent-s p-fluent-m">
+        <div
+          v-for="index in ROW_COUNT"
+          :key="index"
+          class="flex h-8 items-center rounded-fluent-md bg-colorNeutralBackground2 px-fluent-m text-xs text-colorNeutralForeground3"
+        >
+          {{ t('demos.scroll-view.vertical.label', { index }) }}
         </div>
-      </FluereScrollView>
+      </div>
+    </FluereScrollView>
+    <div class="flex flex-wrap gap-fluent-s">
+      <FluereButton
+        size="small"
+        @click="sv?.scrollBy(0, SCROLL_STEP)"
+      >
+        {{ t('demos.scroll-view.api.buttonScrollDown') }}
+      </FluereButton>
+      <FluereButton
+        size="small"
+        @click="sv?.scrollTo(0, 0)"
+      >
+        {{ t('demos.scroll-view.api.buttonTop') }}
+      </FluereButton>
     </div>
-    <ul class="mt-fluent-m space-y-fluent-xs">
+    <ul class="min-h-24 space-y-fluent-xs">
       <li
         v-for="(line, index) in eventLog"
         :key="index"

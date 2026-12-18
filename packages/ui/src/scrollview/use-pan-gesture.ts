@@ -1,21 +1,17 @@
 /**
- * 平移 / 捏合共用状态机（输入无关）。
+ * 触摸和笔共用的平移、捏合与链式传递。对照 microsoft-ui-xaml
+ * winui3/release/2.7.1-experimental (b237d09) src/controls/dev/ScrollPresenter/
+ * ScrollPresenter.cpp 的 OnPointerPressed、SetupVisualInteractionSourceRailingMode
+ * 与 SetupVisualInteractionSourceChainingMode。
  *
- * 触摸（use-touch-input，原生 Touch Events）与笔（use-pointer-input，Pointer
- * Events）两个适配层都驱动同一份状态机：把手势的「落点 / 移动 / 抬起」归一成
- * PanSample 交给这里，由本模块负责 activePointers 追踪、单指平移（含速度采样
- * 与惯性衔接）与双指捏合（委托 use-pinch-input）。
- *
- * 本层刻意不含任何输入种类判定（pointerType / 触摸 identifier）与指针捕获：
- * 前者属适配层职责，后者由指针适配层用 setPointerCapture 处理，原生触摸则由
- * 浏览器的「隐式触摸捕获」天然独占——这样同一个手势不会被两个 hook 重复处理。
+ * Web 没有 InteractionTracker。起点所属视图采样，各层只消耗未处理的位移或倍率。
+ * 触摸和笔的 auto / always 到边界后继续交接，never 截止。锁轴阈值和速度滤波
+ * 属于 Web 手势实现，不对应 Windows 系统内部的物理参数。
  */
 /* oxlint-disable max-statements, max-params, no-ternary, no-magic-numbers, id-length --
- * 指针输入属于 FluereScrollView 的复杂交互流程（对齐 WinUI 3 ScrollView）：
- * 平移状态机的结构性 0/1/2 字面量、Vector2 风格的 { x, y } 分量名、以及组合
- * 各子引擎的 4 参工厂签名均属 API 对齐需要，强行套用结构风格规则会把单次
- * 手势拆成碎片。
+ * 手势采样、二维坐标及各层累积速度需要结构性的 0/1、短坐标名及滚动引擎参数。
  */
+import { onScopeDispose, watch } from 'vue'
 import {
   DEFAULT_INERTIA_DECAY,
   INERTIA_SPEED_THRESHOLD,
@@ -26,167 +22,76 @@ import {
   VELOCITY_SMOOTHING_BETA,
 } from './constants'
 import type { ScrollViewCore } from './core'
+import { createScrollChain, isInputIgnored } from './scroll-chain'
+import type { ClientPoint } from './scroll-chain'
 import type { AnimationEngine } from './use-animation'
 import type { InertiaEngine } from './use-inertia'
-import { usePinchInput } from './use-pinch-input'
+import { applyPinch, samplePinch } from './use-pinch-input'
+import type { PinchSample } from './use-pinch-input'
+import { useScrollApi, type ScrollApi } from './use-scroll-api'
 import type { ScrollBars } from './use-scroll-bars'
 
-/** 归一化的手势采样点：触摸 identifier 与 PointerEvent.pointerId 都映射到 id */
-interface PanSample {
+type Source = 'touch' | 'pen'
+interface PanSample extends ClientPoint {
   id: number
-  x: number
-  y: number
+  /** 在原生滚动区等待主轴判定时，保留实际按下时刻用于计算首帧速度。 */
+  time?: number
 }
 
-/** 平移 / 捏合状态机（由各输入适配层驱动） */
 interface PanGesture {
-  /** 一个指 / 笔落下 */
-  begin: (sample: PanSample) => void
-  /** 已落下的指 / 笔移动 */
-  move: (sample: PanSample) => void
-  /** 一个指 / 笔抬起或取消 */
-  end: (id: number) => void
+  begin: (sample: PanSample, source: Source) => boolean
+  move: (samples: PanSample[]) => void
+  end: (id: number, cancelled: boolean) => void
 }
 
-interface PanState {
-  id: number
-  startX: number
-  startY: number
-  lastX: number
-  lastY: number
+interface Layer {
+  core: ScrollViewCore
+  bars: ScrollBars
+  animation: AnimationEngine
+  inertia: InertiaEngine
+  api: ScrollApi
+}
+
+interface Motion {
   vx: number
   vy: number
-  lastT: number
-  axis: 'both' | 'vertical' | 'horizontal' | undefined
+  moved: boolean
+  zoomCenter?: ClientPoint
 }
 
-/** 指数平滑更新滑行速度 */
-const updatePanVelocity = (
-  current: PanState,
-  delta: { x: number; y: number; time: number },
-): void => {
-  current.vx =
-    VELOCITY_SMOOTHING_ALPHA * current.vx + VELOCITY_SMOOTHING_BETA * (delta.x / delta.time)
-  current.vy =
-    VELOCITY_SMOOTHING_ALPHA * current.vy + VELOCITY_SMOOTHING_BETA * (delta.y / delta.time)
+const chain = createScrollChain<Layer>()
+// 浏览器没有原生 InteractionTracker 速度，超过本采样窗口不再续滑。
+const PAN_RELEASE_PAUSE_MS = 100
+
+const dominantAxis = (core: ScrollViewCore, dx: number, dy: number) => {
+  if (Math.abs(dx) > Math.abs(dy)) {
+    return core.props.horizontalScrollRailMode === 'enabled' ? 'horizontal' : 'both'
+  }
+  return core.props.verticalScrollRailMode === 'enabled' ? 'vertical' : 'both'
 }
 
-const usePanGesture = (
-  core: ScrollViewCore,
-  bars: ScrollBars,
-  animation: AnimationEngine,
-  inertia: InertiaEngine,
-): PanGesture => {
-  const {
-    viewportEl,
-    offsetX,
-    offsetY,
-    clampX,
-    clampY,
-    commitView,
-    setState,
-    canScrollHorizontal,
-    canScrollVertical,
-  } = core
-
-  let panning: PanState | undefined = undefined
-  const activePointers = new Map<number, { x: number; y: number }>()
-  const pinch = usePinchInput(core, bars, () => activePointers)
-
-  const shouldRail = (): boolean => {
-    if (!canScrollHorizontal() || !canScrollVertical()) {
-      return true
-    }
-    return (
-      core.props.horizontalScrollRailMode === 'enabled' &&
-      core.props.verticalScrollRailMode === 'enabled'
-    )
+/** 仅对停止时的结果吸附。抬手后仍将滑行的视图由惯性引擎收尾。 */
+const settle = (layer: Layer, motion: Motion, cancelled: boolean): void => {
+  const { core, bars, animation, inertia } = layer
+  const { offsetX, offsetY, zoomFactor, setState } = core
+  bars.panningActive.value = false
+  if (core.interactionState.value !== 'interaction') {
+    return
   }
-
-  const dominantPanAxis = (totalX: number, totalY: number): 'both' | 'vertical' | 'horizontal' => {
-    if (!shouldRail()) {
-      return 'both'
-    }
-    return Math.abs(totalX) > Math.abs(totalY) ? 'horizontal' : 'vertical'
-  }
-
-  const beginPan = (sample: PanSample): void => {
-    animation.cancelActiveAnimation()
-    inertia.cancelInertia()
-    panning = {
-      id: sample.id,
-      startX: sample.x,
-      startY: sample.y,
-      lastX: sample.x,
-      lastY: sample.y,
-      vx: 0,
-      vy: 0,
-      lastT: globalThis.performance.now(),
-      axis: undefined,
-    }
-    bars.panningActive.value = true
-    setState('interaction')
-    bars.showBars(true)
-  }
-
-  const applyPanDelta = (deltaX: number, deltaY: number): void => {
-    const movedX = canScrollHorizontal() ? deltaX : 0
-    const movedY = canScrollVertical() ? deltaY : 0
-    if (movedX === 0 && movedY === 0) {
-      return
-    }
-    // 内容坐标约定：手指向下（deltaY>0）时内容跟随下移 = offset 减小
-    offsetX.value = clampX(offsetX.value - movedX)
-    offsetY.value = clampY(offsetY.value - movedY)
-    commitView()
-  }
-
-  const panMove = (sample: PanSample): void => {
-    if (!panning || sample.id !== panning.id) {
-      return
-    }
-    const now = globalThis.performance.now()
-    const deltaTime = Math.max(MIN_POINTER_DELTA_TIME, now - panning.lastT)
-    const deltaX = sample.x - panning.lastX
-    const deltaY = sample.y - panning.lastY
-    updatePanVelocity(panning, { x: deltaX, y: deltaY, time: deltaTime })
-    panning.lastX = sample.x
-    panning.lastY = sample.y
-    panning.lastT = now
-
-    if (panning.axis === undefined) {
-      const totalX = sample.x - panning.startX
-      const totalY = sample.y - panning.startY
-      if (Math.hypot(totalX, totalY) > RAIL_THRESHOLD) {
-        panning.axis = dominantPanAxis(totalX, totalY)
-      }
-    }
-    let panX = deltaX
-    let panY = deltaY
-    if (panning.axis === 'vertical') {
-      panX = 0
-    }
-    if (panning.axis === 'horizontal') {
-      panY = 0
-    }
-    applyPanDelta(panX, panY)
-  }
-
-  const endPan = (applyInertia: boolean): void => {
-    if (!panning) {
-      return
-    }
-    const current = panning
-    panning = undefined
-    bars.panningActive.value = false
-    if (!applyInertia) {
-      return
-    }
-    // 内容坐标约定：vx/vy 为手指速度（向下为正），而 offset 随手指反向变化，
-    // 故惯性速度取负，使松手后内容沿手指方向继续滑行
-    const velocityX = canScrollHorizontal() ? -current.vx * MS_PER_SECOND : 0
-    const velocityY = canScrollVertical() ? -current.vy * MS_PER_SECOND : 0
-    if (Math.hypot(velocityX, velocityY) > INERTIA_SPEED_THRESHOLD) {
+  if (!cancelled && motion.moved) {
+    const velocityX =
+      core.canScrollHorizontal() && core.clampX(offsetX.value + motion.vx) !== offsetX.value
+        ? motion.vx * MS_PER_SECOND
+        : 0
+    const velocityY =
+      core.canScrollVertical() && core.clampY(offsetY.value + motion.vy) !== offsetY.value
+        ? motion.vy * MS_PER_SECOND
+        : 0
+    if (
+      !motion.zoomCenter &&
+      animation.resolveAnimationMode('auto') === 'enabled' &&
+      Math.hypot(velocityX, velocityY) > INERTIA_SPEED_THRESHOLD
+    ) {
       inertia.startInertia({
         velocityX,
         velocityY,
@@ -196,53 +101,238 @@ const usePanGesture = (
       })
       return
     }
-    offsetX.value = clampX(offsetX.value)
-    offsetY.value = clampY(offsetY.value)
-    setState('idle')
-    core.applyView()
-  }
-
-  const begin = (sample: PanSample): void => {
-    activePointers.set(sample.id, { x: sample.x, y: sample.y })
-    if (core.props.zoomMode === 'enabled' && activePointers.size === 2) {
-      endPan(false)
-      const viewport = viewportEl.value
-      if (viewport) {
-        pinch.beginPinch(viewport)
+    if (motion.zoomCenter) {
+      if (core.snapZoom(zoomFactor.value) !== zoomFactor.value) {
+        layer.api.zoomTo(zoomFactor.value, motion.zoomCenter)
+        return
       }
+    } else if (
+      core.snapX(offsetX.value) !== offsetX.value ||
+      core.snapY(offsetY.value) !== offsetY.value
+    ) {
+      layer.api.scrollTo(offsetX.value, offsetY.value)
       return
     }
-    if (activePointers.size === 1) {
-      beginPan(sample)
+  }
+  setState('idle')
+}
+
+/** 输入与传给父层的增量采用屏幕坐标。每层各自还原变换比例和 RTL 偏移。 */
+const consumePan = (core: ScrollViewCore, delta: ClientPoint) => {
+  const { offsetX, offsetY, viewportEl } = core
+  const viewport = viewportEl.value
+  if (!delta.x && !delta.y) {
+    return { x: 0, y: 0, remaining: delta }
+  }
+  const bounds = viewport?.getBoundingClientRect()
+  const scaleX = viewport?.clientWidth && bounds?.width ? bounds.width / viewport.clientWidth : 1
+  const scaleY =
+    viewport?.clientHeight && bounds?.height ? bounds.height / viewport.clientHeight : 1
+  const factorX = core.isRtl() ? -scaleX : scaleX
+  const requestedX = offsetX.value + delta.x / factorX
+  const requestedY = offsetY.value + delta.y / scaleY
+  const nextX = core.canScrollHorizontal() ? core.clampX(requestedX) : offsetX.value
+  const nextY = core.canScrollVertical() ? core.clampY(requestedY) : offsetY.value
+  const x = nextX - offsetX.value
+  const y = nextY - offsetY.value
+  return {
+    x,
+    y,
+    remaining: {
+      x: core.props.horizontalScrollChainMode === 'never' ? 0 : (requestedX - nextX) * factorX,
+      y: core.props.verticalScrollChainMode === 'never' ? 0 : (requestedY - nextY) * scaleY,
+    },
+  }
+}
+
+const usePanGesture = (
+  core: ScrollViewCore,
+  bars: ScrollBars,
+  animation: AnimationEngine,
+  inertia: InertiaEngine,
+  api: ScrollApi = useScrollApi(core, animation, inertia),
+): PanGesture => {
+  const owner = { core, bars, animation, inertia, api }
+  const active = new Map<number, PanSample>()
+  const participating = new Map<Layer, Motion>()
+  let source: Source = 'touch'
+  let start: PanSample | undefined = undefined
+  let previous: PanSample | undefined = undefined
+  let pinch: PinchSample | undefined = undefined
+  let lastTime = 0
+  let axis: 'horizontal' | 'vertical' | 'both' | undefined = undefined
+
+  watch(
+    core.rootEl,
+    (root, _, cleanup) => {
+      if (root) {
+        chain.register(root, owner)
+        cleanup(() => chain.unregister(root))
+      }
+    },
+    { flush: 'sync', immediate: true },
+  )
+
+  const join = (layer: Layer): Motion => {
+    const current = participating.get(layer)
+    if (current && layer.core.interactionState.value === 'interaction') {
+      return current
+    }
+    layer.animation.cancelActiveAnimation()
+    layer.bars.panningActive.value = true
+    layer.core.setState('interaction')
+    layer.bars.showBars(true, source)
+    const motion = { vx: 0, vy: 0, moved: false }
+    participating.set(layer, motion)
+    return motion
+  }
+
+  const finish = (cancelled: boolean): void => {
+    for (const [layer, motion] of participating) {
+      settle(layer, motion, cancelled || isInputIgnored(layer.core, source))
+    }
+    participating.clear()
+  }
+  onScopeDispose(() => finish(true))
+
+  const pan = (point: PanSample): void => {
+    if (!previous || !start) {
+      return
+    }
+    const now = globalThis.performance.now()
+    const elapsed = Math.max(MIN_POINTER_DELTA_TIME, now - lastTime)
+    const dx = start.x - point.x
+    const dy = start.y - point.y
+    if (!axis && Math.hypot(dx, dy) > RAIL_THRESHOLD) {
+      axis = dominantAxis(core, dx, dy)
+    }
+    let delta = {
+      x: axis === 'vertical' ? 0 : previous.x - point.x,
+      y: axis === 'horizontal' ? 0 : previous.y - point.y,
+    }
+    previous = point
+    lastTime = now
+
+    // 速度只计入实际移动量。碰到边界后，内层不能在松手时再沿同一轴启动惯性。
+    let layer: Layer | undefined = owner
+    while (layer) {
+      const view = layer.core
+      if (!isInputIgnored(view, source)) {
+        const { x, y, remaining } = consumePan(view, delta)
+        if (x || y) {
+          const motion = join(layer)
+          motion.moved = true
+          motion.vx = x
+            ? VELOCITY_SMOOTHING_ALPHA * motion.vx + (VELOCITY_SMOOTHING_BETA * x) / elapsed
+            : 0
+          motion.vy = y
+            ? VELOCITY_SMOOTHING_ALPHA * motion.vy + (VELOCITY_SMOOTHING_BETA * y) / elapsed
+            : 0
+          view.offsetX.value += x
+          view.offsetY.value += y
+          view.commitView()
+        } else {
+          const motion = participating.get(layer)
+          if (motion) {
+            motion.vx = 0
+            motion.vy = 0
+          }
+        }
+        delta = remaining
+      }
+      layer = chain.parent(view.rootEl.value)
     }
   }
 
-  const move = (sample: PanSample): void => {
-    const point = activePointers.get(sample.id)
-    if (point) {
-      point.x = sample.x
-      point.y = sample.y
+  const zoom = (before: PinchSample, after: PinchSample): void => {
+    let layer: Layer | undefined = owner
+    const delta = {
+      factor: after.distance / before.distance,
+      previous: before.center,
+      center: after.center,
     }
-    if (pinch.isActive()) {
-      pinch.onPointerMove()
-      return
+    while (layer) {
+      const view = layer.core
+      const viewport = view.viewportEl.value
+      if (viewport && !isInputIgnored(view, source)) {
+        if (view.props.zoomMode === 'enabled') {
+          const motion = join(layer)
+          const { remaining, center } = applyPinch(view, viewport, delta)
+          motion.moved = true
+          motion.zoomCenter = center
+          if (remaining === 1) {
+            break
+          }
+          delta.factor = remaining
+          delta.previous = delta.center
+        }
+        if (view.props.zoomChainMode === 'never') {
+          break
+        }
+      }
+      layer = chain.parent(view.rootEl.value)
     }
-    panMove(sample)
   }
 
-  const end = (id: number): void => {
-    const existed = activePointers.delete(id)
-    if (!existed) {
+  const preparePan = (point: PanSample | undefined, time = globalThis.performance.now()): void => {
+    start = point
+    previous = point
+    axis = undefined
+    lastTime = time
+  }
+
+  const begin = (sample: PanSample, kind: Source): boolean => {
+    if (active.size && kind !== source) {
+      return false
+    }
+    source = kind
+    active.set(sample.id, sample)
+    if (active.size === 1) {
+      preparePan(sample, sample.time)
+      join(owner)
+    } else if (active.size === 2) {
+      for (const motion of participating.values()) {
+        motion.vx = 0
+        motion.vy = 0
+      }
+      pinch = samplePinch(active)
+    }
+    return true
+  }
+
+  const move = (samples: PanSample[]): void => {
+    for (const sample of samples) {
+      active.set(sample.id, sample)
+    }
+    if (pinch) {
+      const next = samplePinch(active)
+      if (next) {
+        zoom(pinch, next)
+        pinch = next
+      }
+    } else if (samples[0]) {
+      pan(samples[0])
+    }
+  }
+
+  const end = (id: number, cancelled: boolean): void => {
+    if (!active.delete(id)) {
       return
     }
-    if (pinch.isActive()) {
-      pinch.onPointerUp(activePointers.size)
+    if (active.size >= 2) {
+      pinch = samplePinch(active)
       return
     }
-    if (!panning || id !== panning.id) {
-      return
+    // 用户停住后再抬手不应使用最后一次快速移动的残留速度。
+    if (globalThis.performance.now() - lastTime > PAN_RELEASE_PAUSE_MS) {
+      for (const motion of participating.values()) {
+        motion.vx = 0
+        motion.vy = 0
+      }
     }
-    endPan(true)
+    pinch = undefined
+    finish(cancelled)
+    preparePan(active.values().next().value)
   }
 
   return { begin, move, end }

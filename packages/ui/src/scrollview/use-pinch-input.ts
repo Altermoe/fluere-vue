@@ -1,103 +1,77 @@
 /**
- * 双指捏合缩放：以两指中点为中心实时应用缩放。
- *
- * 与单指平移（use-pointer-input）共享 activePointers 追踪表，通过
- * getActivePointers 访问器注入，避免本模块直接持有全局指针状态。
- */
-/* oxlint-disable max-statements, no-ternary, no-magic-numbers, id-length --
- * 捏合几何（起始距离 / 中心点）与结构性 0/1/2 字面量（指针数量边界）属
- * 领域计算，且 API 刻意使用 Vector2 风格的 { x, y } 分量名。
+ * 捏合按相邻两帧的距离比缩放。两指中点本身也会移动，因此要把上一帧中心下方的
+ * 内容映射到这一帧的中心。参考 winui3/release/2.7.1-experimental (b237d09)
+ * src/controls/dev/ScrollPresenter/ScrollPresenter.cpp 的
+ * SetupVisualInteractionSourceCenterPointModifier 与 RTL 坐标转换。
  */
 import { HALF } from './constants'
 import type { ScrollViewCore } from './core'
-import type { ScrollBars } from './use-scroll-bars'
+import { viewportPoint } from './scroll-chain'
+import type { ClientPoint } from './scroll-chain'
 
-/** 捏合层暴露给指针协调模块的对象 */
-interface PinchInput {
-  /** 捏合是否进行中 */
-  isActive: () => boolean
-  /** 在两指落点成立时启动捏合（由指针模块先结束平移） */
-  beginPinch: (viewport: HTMLElement) => void
-  /** 任一指针移动时按当前两指距离重算缩放 */
-  onPointerMove: () => void
-  /** 指针抬起后，若剩余指针不足两指则结束捏合并复位状态 */
-  onPointerUp: (remaining: number) => void
+interface PinchSample {
+  distance: number
+  center: ClientPoint
 }
 
-interface PinchState {
-  startDist: number
-  startZoom: number
-  cx: number
-  cy: number
+const samplePinch = (points: ReadonlyMap<number, ClientPoint>): PinchSample | undefined => {
+  const [first, second] = points.values()
+  if (!first || !second) {
+    return undefined
+  }
+  return {
+    distance: Math.max(1, Math.hypot(second.x - first.x, second.y - first.y)),
+    center: { x: (first.x + second.x) * HALF, y: (first.y + second.y) * HALF },
+  }
 }
 
-const usePinchInput = (
+const logicalPoint = (
   core: ScrollViewCore,
-  bars: ScrollBars,
-  getActivePointers: () => ReadonlyMap<number, { x: number; y: number }>,
-): PinchInput => {
-  const { offsetX, offsetY, zoomFactor, clampX, clampY, commitView, setState } = core
-
-  let pinch: PinchState | undefined = undefined
-
-  const isActive = (): boolean => pinch !== undefined
-
-  const beginPinch = (viewport: HTMLElement): void => {
-    const points = [...getActivePointers().values()]
-    const [first, second] = points
-    if (!first || !second) {
-      return
-    }
-    const rect = viewport.getBoundingClientRect()
-    pinch = {
-      startDist: Math.hypot(second.x - first.x, second.y - first.y) || 1,
-      startZoom: zoomFactor.value,
-      cx: (first.x + second.x) * HALF - rect.left,
-      cy: (first.y + second.y) * HALF - rect.top,
-    }
-    setState('interaction')
-    bars.showBars(true)
+  viewport: HTMLElement,
+  client: ClientPoint,
+): ClientPoint => {
+  const point = viewportPoint(viewport, client)
+  if (core.isRtl()) {
+    point.x = core.viewportWidth.value - point.x
   }
-
-  /** 以视口坐标 (centerX, centerY) 为中心立即应用缩放 */
-  const applyZoomCentered = (nextZoom: number, centerX: number, centerY: number): void => {
-    const fromZoom = zoomFactor.value
-    const toZoom = Math.min(Math.max(nextZoom, core.props.minZoomFactor), core.props.maxZoomFactor)
-    if (toZoom === fromZoom) {
-      return
-    }
-    zoomFactor.value = toZoom
-    offsetX.value = clampX(core.scaleAboutCenter(offsetX.value, centerX, toZoom / fromZoom))
-    offsetY.value = clampY(core.scaleAboutCenter(offsetY.value, centerY, toZoom / fromZoom))
-    commitView()
-    bars.showBars(true)
-  }
-
-  const onPointerMove = (): void => {
-    if (!pinch || getActivePointers().size !== 2) {
-      return
-    }
-    const points = [...getActivePointers().values()]
-    const [first, second] = points
-    if (!first || !second) {
-      return
-    }
-    const distance = Math.hypot(second.x - first.x, second.y - first.y) || 1
-    const ratio = distance / pinch.startDist
-    applyZoomCentered(pinch.startZoom * ratio, pinch.cx, pinch.cy)
-  }
-
-  const onPointerUp = (remaining: number): void => {
-    if (!pinch) {
-      return
-    }
-    if (remaining < 2) {
-      pinch = undefined
-      setState('idle')
-    }
-  }
-
-  return { isActive, beginPinch, onPointerMove, onPointerUp }
+  return point
 }
 
-export { usePinchInput, type PinchInput }
+interface PinchDelta {
+  factor: number
+  previous: ClientPoint
+  center: ClientPoint
+}
+
+/** 返回本层未消化的倍率，跨层传递时只平移一次。 */
+const applyPinch = (core: ScrollViewCore, viewport: HTMLElement, delta: PinchDelta) => {
+  const { offsetX, offsetY, zoomFactor, props } = core
+  const previous = logicalPoint(core, viewport, delta.previous)
+  const physical = viewportPoint(viewport, delta.center)
+  const center = {
+    x: core.isRtl() ? core.viewportWidth.value - physical.x : physical.x,
+    y: physical.y,
+  }
+  const from = zoomFactor.value
+  const requested = from * delta.factor
+  const next = core.clampZoom(requested)
+  const ratio = next / from
+  const startX = offsetX.value
+  const startY = offsetY.value
+  zoomFactor.value = next
+  if (props.horizontalScrollMode === 'disabled') {
+    center.x = previous.x
+  }
+  if (props.verticalScrollMode === 'disabled') {
+    center.y = previous.y
+  }
+  offsetX.value = core.clampX((startX + previous.x) * ratio - center.x)
+  offsetY.value = core.clampY((startY + previous.y) * ratio - center.y)
+  if (from !== next || startX !== offsetX.value || startY !== offsetY.value) {
+    core.commitView()
+  }
+  return { remaining: requested / next, center: physical }
+}
+
+export { applyPinch, samplePinch }
+export type { PinchSample }

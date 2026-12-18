@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { FluereScrollView } from '@fluere-vue/ui'
 
-const { t } = useDocsI18n()
+const { t, locale } = useDocsI18n()
 
 /* 演示常量（避免 lint no-magic-numbers） */
-const NESTED_OUTER_ROW_COUNT = 4
+const NESTED_OUTER_ROW_COUNT = 1
 const NESTED_OUTER_TAIL_COUNT = 6
 const NESTED_INNER_ROW_COUNT = 10
 </script>
 
 <template>
   <div class="h-96">
-    <FluereScrollView class="h-full">
+    <FluereScrollView
+      :locale="locale"
+      class="h-full"
+    >
       <div class="space-y-fluent-l p-fluent-l">
         <div
           v-for="index in NESTED_OUTER_ROW_COUNT"
@@ -21,8 +24,11 @@ const NESTED_INNER_ROW_COUNT = 10
           {{ t('demos.scroll-view.nested.labelOuter', { index }) }}
         </div>
 
-        <div class="h-40">
-          <FluereScrollView class="h-full">
+        <div class="h-32">
+          <FluereScrollView
+            :locale="locale"
+            class="h-full"
+          >
             <div class="space-y-fluent-s p-fluent-m">
               <div
                 v-for="index in NESTED_INNER_ROW_COUNT"
@@ -35,8 +41,12 @@ const NESTED_INNER_ROW_COUNT = 10
           </FluereScrollView>
         </div>
 
-        <div class="h-40">
-          <FluereScrollView class="h-full">
+        <div class="h-32">
+          <FluereScrollView
+            vertical-scroll-chain-mode="always"
+            :locale="locale"
+            class="h-full"
+          >
             <div class="space-y-fluent-s p-fluent-m">
               <div
                 v-for="index in NESTED_INNER_ROW_COUNT"

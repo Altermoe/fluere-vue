@@ -5,12 +5,11 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { BARS_HIDE_DELAY } from '../constants'
 import { useScrollBars } from '../use-scroll-bars'
 import { makeCore, scoped } from './helpers'
 
-const makeBars = () => {
-  const core = makeCore()
+const makeBars = (options?: Parameters<typeof makeCore>[0]) => {
+  const core = makeCore(options)
   const { value: bars, dispose } = scoped(() => useScrollBars(core))
   return { core, bars, dispose }
 }
@@ -27,8 +26,8 @@ const makeHoverRoot = (core: ReturnType<typeof makeCore>) => {
   root.appendChild(child)
   core.setElement('rootEl', root)
 
-  const over = (target: EventTarget = child): PointerEvent => {
-    const event = new PointerEvent('pointerover', { bubbles: true })
+  const over = (target: EventTarget = child, pointerType = 'mouse'): PointerEvent => {
+    const event = new PointerEvent('pointerover', { bubbles: true, pointerType })
     Object.defineProperty(event, 'target', { value: target, configurable: true })
     return event
   }
@@ -73,13 +72,46 @@ describe('useScrollBars · 拇指几何', () => {
     core.viewportHeight.value = 200 // scrollable = 800
     core.offsetY.value = 0
     await nextTick()
-    // 可用行程 176：length = max(30, 176 * 200/1000) = 35.2；maxTravel = 140.8
-    expect(style.height).toBe('35.2px')
+    // 可用行程 176：length = max(30, 176 * 200/1000) = 35.2 → 四舍五入 35；剩余行程 = 141
+    expect(style.height).toBe('35px')
     expect(style.transform).toBe('translateY(0px)')
 
-    core.offsetY.value = 400 // ratio 0.5 → 0.5 * 140.8
+    core.offsetY.value = 400 // ratio 0.5 → 0.5 * 141
     await nextTick()
-    expect(style.transform).toBe('translateY(70.4px)')
+    expect(style.transform).toBe('translateY(70.5px)')
+    dispose()
+  })
+
+  it('短轨与零滚动范围不绘制滑块，恢复空间时重新显示', async () => {
+    const { core, dispose } = makeBars({ props: { verticalScrollBarVisibility: 'visible' } })
+    const style = setVerticalThumb(core)
+    core.viewportHeight.value = 200
+    await nextTick()
+    expect(style.visibility).toBe('hidden')
+    core.extentHeight.value = 2000
+    core.setElement('vBarEl', { clientHeight: 54 })
+    await nextTick()
+    expect(style.visibility).toBe('hidden')
+    core.setElement('vBarEl', { clientHeight: 100 })
+    await nextTick()
+    expect(style.visibility).toBe('')
+    expect(style.height).toBe('30px')
+    dispose()
+  })
+
+  it('RTL 横条的零偏移对应轨道右端', async () => {
+    const { core, dispose } = makeBars()
+    const thumb = { style: {} as Record<string, string>, offsetLeft: TRAVEL_INSET }
+    vi.spyOn(core, 'isRtl').mockReturnValue(true)
+    core.viewportWidth.value = 200
+    core.extentWidth.value = 1000
+    core.setElement('hBarEl', { clientWidth: 200 })
+    core.setElement('hThumbEl', thumb)
+    await nextTick()
+    expect(thumb.style.transform).toBe('translateX(141px)')
+    core.offsetX.value = 800
+    await nextTick()
+    expect(thumb.style.transform).toBe('translateX(0px)')
     dispose()
   })
 
@@ -120,7 +152,7 @@ describe('useScrollBars · 展开 / 收起时机', () => {
     vi.useRealTimers()
   })
 
-  it('指针进入立即显示（无延迟），退出后 BARS_HIDE_DELAY 收起', () => {
+  it('指针在内容上停留、移出后都会收起，移动则重新计时', () => {
     vi.useFakeTimers()
     const { core, bars, dispose } = makeBars()
     const { over, out } = makeHoverRoot(core)
@@ -129,16 +161,103 @@ describe('useScrollBars · 展开 / 收起时机', () => {
     expect(bars.barsVisible.value).toBe(true)
     expect(bars.barsImmediate.value).toBe(true)
 
-    // 悬停期间不收起
-    vi.advanceTimersByTime(BARS_HIDE_DELAY)
+    vi.advanceTimersByTime(1900)
+    bars.onPointerMoveViewport(over())
+    vi.advanceTimersByTime(1999)
+    expect(bars.barsVisible.value).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(bars.barsVisible.value).toBe(false)
+    bars.onPointerMoveViewport(over())
     expect(bars.barsVisible.value).toBe(true)
 
     // 退出（relatedTarget 离开本视图）后延迟收起
     bars.onPointerOutViewport(out())
-    vi.advanceTimersByTime(BARS_HIDE_DELAY - 1)
+    vi.advanceTimersByTime(2000 - 1)
     expect(bars.barsVisible.value).toBe(true)
     vi.advanceTimersByTime(1)
     expect(bars.barsVisible.value).toBe(false)
+    dispose()
+  })
+
+  it('程序化修改 offset 后显示，动画结束后计时隐藏', async () => {
+    vi.useFakeTimers()
+    const { core, bars, dispose } = makeBars()
+    core.setState('animation')
+    core.offsetY.value = 100
+    await nextTick()
+    vi.advanceTimersByTime(3000)
+    expect(bars.barsVisible.value).toBe(true)
+    core.setState('idle')
+    vi.advanceTimersByTime(2000)
+    expect(bars.barsVisible.value).toBe(false)
+    dispose()
+  })
+
+  it('键盘聚焦时显示触摸式细条，已有鼠标条时保留该形态', () => {
+    vi.useFakeTimers()
+    const { core, bars, dispose } = makeBars()
+    const { root, child, over } = makeHoverRoot(core)
+    root.addEventListener('focusin', bars.onFocusIn)
+    child.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    expect(bars.barsVisible.value).toBe(true)
+    expect(bars.barClasses('vertical')['fui-scrollview__scrollbar--panning']).toBe(true)
+    vi.advanceTimersByTime(500)
+    expect(bars.barsVisible.value).toBe(false)
+    bars.onPointerOverViewport(over())
+    child.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    expect(bars.barClasses('vertical')['fui-scrollview__scrollbar--panning']).toBe(false)
+    vi.advanceTimersByTime(500)
+    expect(bars.barsVisible.value).toBe(true)
+    dispose()
+  })
+
+  it('触摸使用整轨和 32px 最小长度，松手后 500ms 收起', async () => {
+    vi.useFakeTimers()
+    const { core, bars, dispose } = makeBars()
+    const { child, over } = makeHoverRoot(core)
+    const style = setVerticalThumb(core)
+    core.viewportHeight.value = 200
+    core.extentHeight.value = 1000
+    bars.onPointerOverViewport(over(child, 'touch'))
+    bars.panningActive.value = true
+    bars.showBars(true)
+    await nextTick()
+    expect(style.height).toBe('40px')
+    expect(bars.barClasses('vertical')['fui-scrollview__scrollbar--panning']).toBe(true)
+    core.extentHeight.value = 2000
+    await nextTick()
+    expect(style.height).toBe('32px')
+    bars.panningActive.value = false
+    vi.advanceTimersByTime(499)
+    expect(bars.barsVisible.value).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(bars.barsVisible.value).toBe(false)
+    bars.onPointerMoveViewport(over())
+    await nextTick()
+    expect(style.height).toBe('30px')
+    dispose()
+  })
+
+  it('停在轨道上保持该轴展开，离开后重新计时', () => {
+    vi.useFakeTimers()
+    const { core, bars, dispose } = makeBars()
+    const { over } = makeHoverRoot(core)
+    bars.onBarPointerEnter('horizontal', over())
+    vi.advanceTimersByTime(4000)
+    expect(bars.barsVisible.value).toBe(true)
+    expect(bars.barClasses('horizontal')['fui-scrollview__scrollbar--expanded']).toBe(true)
+    expect(bars.barClasses('vertical')['fui-scrollview__scrollbar--expanded']).toBe(false)
+    bars.onBarPointerLeave('horizontal')
+    vi.advanceTimersByTime(2000)
+    expect(bars.barsVisible.value).toBe(false)
+    dispose()
+  })
+
+  it('显式 visible 仅让该轴常驻展开', () => {
+    const { bars, dispose } = makeBars({ props: { horizontalScrollBarVisibility: 'visible' } })
+    expect(bars.barClasses('horizontal')['fui-scrollview__scrollbar--visible']).toBe(true)
+    expect(bars.barClasses('horizontal')['fui-scrollview__scrollbar--expanded']).toBe(true)
+    expect(bars.barClasses('vertical')['fui-scrollview__scrollbar--visible']).toBe(false)
     dispose()
   })
 
@@ -149,8 +268,11 @@ describe('useScrollBars · 展开 / 收起时机', () => {
     bars.panningActive.value = true
     bars.onPointerOverViewport(over())
     bars.onPointerOutViewport(out())
-    vi.advanceTimersByTime(BARS_HIDE_DELAY * 2)
+    vi.advanceTimersByTime(4000)
     expect(bars.barsVisible.value).toBe(true)
+    bars.panningActive.value = false
+    vi.advanceTimersByTime(2000)
+    expect(bars.barsVisible.value).toBe(false)
     dispose()
   })
 
@@ -163,7 +285,7 @@ describe('useScrollBars · 展开 / 收起时机', () => {
     expect(bars.barsImmediate.value).toBe(true)
 
     bars.onPointerOutViewport(out())
-    vi.advanceTimersByTime(BARS_HIDE_DELAY)
+    vi.advanceTimersByTime(2000)
     expect(bars.barsVisible.value).toBe(false)
     expect(bars.barsImmediate.value).toBe(false)
     dispose()
@@ -239,7 +361,7 @@ describe('useScrollBars · 展开 / 收起时机', () => {
     // 子级先进入自身轨道 → 显示 + 展开轨道
     bars.onPointerOverViewport(over(childTrack))
     expect(bars.barsVisible.value).toBe(true)
-    bars.onBarPointerEnter()
+    bars.onBarPointerEnter('vertical', over(root))
     expect(bars.trackExpanded.value).toBe(true)
 
     // 指针移入外层（祖先）ScrollView 的轨道区域：子级不再是「最内层」
@@ -255,17 +377,17 @@ describe('useScrollBars · 展开 / 收起时机', () => {
 describe('useScrollBars · 轨道展开', () => {
   it('指针进入滚动条命中区才展开轨道，离开即收起', () => {
     const { core, bars, dispose } = makeBars()
-    const { over } = makeHoverRoot(core)
+    const { root, over } = makeHoverRoot(core)
 
     // 仅在滚动容器内：滑块显示，但轨道保持收起
     bars.onPointerOverViewport(over())
     expect(bars.barsVisible.value).toBe(true)
     expect(bars.trackExpanded.value).toBe(false)
 
-    bars.onBarPointerEnter()
+    bars.onBarPointerEnter('vertical', over(root))
     expect(bars.trackExpanded.value).toBe(true)
 
-    bars.onBarPointerLeave()
+    bars.onBarPointerLeave('vertical')
     expect(bars.trackExpanded.value).toBe(false)
     dispose()
   })
@@ -275,7 +397,7 @@ describe('useScrollBars · 轨道展开', () => {
     const { over } = makeHoverRoot(core)
 
     bars.onPointerOverViewport(over())
-    bars.thumbDragging.value = true
+    bars.thumbDragging.value = 'vertical'
     expect(bars.trackExpanded.value).toBe(true)
     dispose()
   })

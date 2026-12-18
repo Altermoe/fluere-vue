@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { FluereScrollView } from '@fluere-vue/ui'
 
-const { t } = useDocsI18n()
+const { t, locale } = useDocsI18n()
 
 /* 演示常量（避免 lint no-magic-numbers） */
 const BAR_ROW_COUNT = 12
@@ -14,7 +14,10 @@ const BAR_ROW_COUNT = 12
         {{ t('demos.scroll-view.barVisibility.labelAuto') }}
       </p>
       <div class="h-40">
-        <FluereScrollView class="h-full">
+        <FluereScrollView
+          :locale="locale"
+          class="h-full"
+        >
           <div class="space-y-fluent-s p-fluent-m">
             <div
               v-for="index in BAR_ROW_COUNT"
@@ -31,6 +34,7 @@ const BAR_ROW_COUNT = 12
       </p>
       <div class="h-40">
         <FluereScrollView
+          :locale="locale"
           class="h-full"
           vertical-scroll-bar-visibility="visible"
         >
@@ -50,6 +54,7 @@ const BAR_ROW_COUNT = 12
       </p>
       <div class="h-40">
         <FluereScrollView
+          :locale="locale"
           class="h-full"
           vertical-scroll-bar-visibility="hidden"
         >

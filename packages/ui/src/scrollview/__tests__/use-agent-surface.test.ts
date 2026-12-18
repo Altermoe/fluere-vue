@@ -179,6 +179,23 @@ describe('useAgentSurface · 入站命令', () => {
     disposal()
   })
 
+  it('只请求纵向移动时，横向仍能停在两个吸附点之间', async () => {
+    const { core, agent, disposal } = makeHarness({
+      horizontalSnapPoints: [0, 100],
+      verticalSnapPoints: [0, 100],
+    })
+    core.viewportWidth.value = 300
+    core.extentWidth.value = 1000
+    core.offsetX.value = 35
+    core.viewportHeight.value = 100
+    core.extentHeight.value = 1000
+    const root = bindRoot(core, agent)
+    dispatchCommand(root, SCROLL_VIEW_AGENT_EVENTS.scrollBy, { y: 75, animationMode: 'disabled' })
+    expect(core.offsetX.value).toBe(35)
+    expect(core.offsetY.value).toBe(100)
+    disposal()
+  })
+
   it('带动画的命令在动画结束后才回执', async () => {
     const clock = installRafClock()
     const { core, agent, disposal } = makeHarness()
@@ -263,6 +280,55 @@ describe('useAgentSurface · 入站命令', () => {
     expect(core.offsetY.value).toBe(100)
     await nextTick()
     disposal()
+  })
+
+  it('可逐次忽略吸附，同一刷新周期里紧跟的动画结束后才返回最终值', async () => {
+    const clock = installRafClock()
+    const { core, agent, disposal } = makeHarness({ verticalSnapPoints: [0, 100, 200] })
+    core.viewportHeight.value = 100
+    core.extentHeight.value = 1000
+    const root = bindRoot(core, agent)
+    const settled = collectSettled(root)
+    dispatchCommand(root, SCROLL_VIEW_AGENT_EVENTS.scrollTo, {
+      y: 75,
+      snapPointsMode: 'ignore',
+      animationMode: 'disabled',
+    })
+    expect(core.offsetY.value).toBe(75)
+    dispatchCommand(root, SCROLL_VIEW_AGENT_EVENTS.scrollTo, { y: 175 })
+    await nextTick()
+    expect(settled).toHaveLength(0)
+    clock.run(1000)
+    await nextTick()
+    expect(settled).toEqual([{ x: 0, y: 200, zoomFactor: 1 }])
+    clock.dispose()
+    disposal()
+  })
+
+  it('嵌套命令只由最近的视图执行，非法选择器也能收到一次回执', async () => {
+    const outer = makeHarness()
+    const inner = makeHarness()
+    const parent = bindRoot(outer.core, outer.agent)
+    const child = bindRoot(inner.core, inner.agent)
+    for (const root of [parent, child]) {
+      root.classList.add('fui-scrollview')
+    }
+    for (const { core } of [inner, outer]) {
+      core.viewportHeight.value = 100
+      core.extentHeight.value = 1000
+    }
+    parent.append(child)
+    const settled = collectSettled(parent)
+    dispatchCommand(child, SCROLL_VIEW_AGENT_EVENTS.scrollBy, { y: 75, animationMode: 'disabled' })
+    await nextTick()
+    expect(outer.core.offsetY.value).toBe(0)
+    expect(inner.core.offsetY.value).toBe(75)
+    expect(settled).toHaveLength(1)
+    dispatchCommand(child, SCROLL_VIEW_AGENT_EVENTS.bringIntoView, { selector: '[' })
+    await nextTick()
+    expect(settled).toHaveLength(2)
+    inner.disposal()
+    outer.disposal()
   })
 
   it('agentCommands=false 时忽略命令', async () => {

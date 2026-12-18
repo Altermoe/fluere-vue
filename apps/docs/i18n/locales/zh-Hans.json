@@ -650,42 +650,51 @@
       "agent": {
         "label": "日志列表",
         "labelRow": "第 {index} 行",
-        "buttonScrollBy": "模拟 Agent：下滚 {step}px",
-        "buttonBringIntoView": "模拟 Agent：把第 {row} 行滚入视口",
-        "buttonScrollToTop": "模拟 Agent：回到顶部",
+        "buttonScrollBy": "下滚 {step} px",
+        "buttonBringIntoView": "显示第 {row} 行",
+        "buttonScrollToTop": "回到顶部",
         "readout": "（读取 data-* 中…）"
       },
       "api": {
-        "buttonScrollDown": "下滚 120px",
-        "buttonScrollUp": "上滚 120px",
+        "buttonScrollDown": "下滚 120 px",
+        "buttonScrollUp": "上滚 120 px",
         "buttonTop": "回到顶部",
         "buttonZoomIn": "放大",
         "buttonZoomOut": "缩小",
-        "readout": "（交互后显示）"
+        "readout": "正在测量视口…"
       },
       "barVisibility": {
-        "labelAuto": "auto（默认，overlay）",
+        "labelAuto": "auto（自动隐藏）",
         "labelVisible": "visible（常驻）",
         "labelHidden": "hidden（仍可滚动）"
       },
+      "controller": {
+        "label": "垂直滚动位置"
+      },
       "hashWarning": {
-        "title": "正文标题的 hash 锚点暂不可用",
-        "message": "本站正文区由 ScrollView（transform 表达偏移）承载滚动，原生 hash 锚点（#…）因此失效，点击 h2 小节标题不会跳转到对应位置。此问题暂不修复，标题已改为普通文本。"
+        "title": "正文标题暂不支持锚点跳转",
+        "message": "本站正文使用 ScrollView 滚动。浏览器无法通过网址中的锚点直接定位到小节，因此小节标题显示为普通文本。"
       },
       "horizontal": {
         "label": "卡片 {index}"
       },
       "nested": {
-        "labelOuter": "外层内容 {index} · 指针在此处滚轮才会滚动外层",
-        "labelInnerA": "内层 A · 第 {index} 行（滚到底后外层不动）",
-        "labelInnerB": "内层 B · 第 {index} 行（滚到底后外层不动）",
+        "labelOuter": "外层 · 第 {index} 行",
+        "labelInnerA": "内层 A · auto · 第 {index} 行",
+        "labelInnerB": "内层 B · always · 第 {index} 行",
         "labelOuterTail": "外层尾部内容 {index}"
       },
+      "snap": {
+        "row": "第 {index} 行 · {offset} px",
+        "snap": "滚到 {target} px 并吸附",
+        "ignore": "滚到 {target} px，忽略吸附",
+        "offset": "垂直偏移 {offset} px"
+      },
       "vertical": {
-        "label": "第 {index} 行内容 · Windows 11 原生滚动体验"
+        "label": "第 {index} 行"
       },
       "zoom": {
-        "label": "Ctrl + 滚轮缩放"
+        "label": "按住 Ctrl 或 ⌘ 并滚动滚轮缩放"
       }
     },
     "slider": {

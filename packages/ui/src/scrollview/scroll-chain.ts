@@ -1,71 +1,134 @@
 /**
- * 嵌套 ScrollView 之间的滚轮归属与滚动链式传递。
+ * WinUI Gallery v3.1.0，microsoft-ui-xaml winui3/release/2.7.1-experimental
+ * (b237d09) src/controls/dev/ScrollPresenter/ScrollPresenter.cpp：
+ * SetupVisualInteractionSourceChainingMode 分别设置 X、Y、Scale，
+ * OnPointerPressed 先检查设备、滚动能力与子控件的手势配置。
  *
- * 滚轮事件会沿 DOM 冒泡：指针位于内层 ScrollView 内时，外层 ScrollView 根节点
- * 上的 wheel 监听同样会被触发，若不处理，外层会重复应用同一份增量（表现为
- * 「内层滚动、外层跟着滚」，内层到极限时外层更是立刻接管）。本模块因此维护
- * 两份状态：
- *
- *  - 归属标记（claimedWheelEvents）：取得归属的 ScrollView 在事件上打标，祖先
- *    在 onWheel 开头跳过；事件本身仍正常冒泡，业务侧其它 wheel 监听器不受影响。
- *    对齐 WinUI 3：指针在子滚动容器内时，滚轮不会扩散到外层，无论是否到极限。
- *  - 链式注册表（registry）：「根元素 → 处理器」映射，仅供 scrollChainMode
- *    ='always' 的旧链式路径查找最近的外层 ScrollView 并交出剩余增量。
+ * Web 使用 WeakSet 给冒泡事件标记单一接收方，WeakMap 查找接收剩余量的父视图。
+ * 不阻止业务事件冒泡。鼠标滚轮与触控使用独立的链，避免传递中混用输入策略。
  */
+import type { ScrollViewCore } from './core'
+import type { ScrollingInputKinds } from './types'
 
 interface ScrollChainHandle {
-  /** 应用剩余的滚动增量（含自身模式的判断与钳制） */
   chainScrollBy: (dx: number, dy: number) => void
+  chainZoomBy?: (factor: number, client: ClientPoint) => void
 }
 
-/* ------------------------------------------------------------------ */
-/* 滚轮归属标记：同一次事件只允许最近的可用 ScrollView 接管               */
-/* ------------------------------------------------------------------ */
-
-/**
- * 已在本轮冒泡中取得归属的滚轮事件。
- *
- * 用 WeakSet 而非在事件对象上挂属性：不改动外部传入的事件对象，且随事件被
- * 回收后自动释放；同一事件对象会沿冒泡路径传递给所有祖先，故可用身份比对。
- */
-const claimedWheelEvents = new WeakSet<Event>()
-
-/** 声明本次滚轮事件由本 ScrollView 接管（祖先随后会跳过） */
-const claimWheelEvent = (event: Event): void => {
-  claimedWheelEvents.add(event)
+interface ClientPoint {
+  x: number
+  y: number
 }
 
-/** 本次滚轮事件是否已被某个后代 ScrollView 接管 */
-const isWheelEventClaimed = (event: Event): boolean => claimedWheelEvents.has(event)
+const claimedEvents = new WeakSet<Event>()
 
-const registry = new WeakMap<HTMLElement, ScrollChainHandle>()
-
-const registerScrollChain = (root: HTMLElement, handle: ScrollChainHandle): void => {
-  registry.set(root, handle)
+const claimInput = (event: Event): void => {
+  claimedEvents.add(event)
 }
 
-const unregisterScrollChain = (root: HTMLElement): void => {
-  registry.delete(root)
+const isInputClaimed = (event: Event): boolean => event.defaultPrevented || claimedEvents.has(event)
+
+const isInputIgnored = (core: ScrollViewCore, kind: ScrollingInputKinds): boolean => {
+  const ignored = core.props.ignoredInputKinds
+  const kinds = Array.isArray(ignored) ? ignored : [ignored]
+  return kinds.includes('all') || kinds.includes(kind)
 }
 
-/** 从自身根元素向上查找最近的外层 ScrollView 处理器 */
-const findParentScroller = (ownRoot: HTMLElement): ScrollChainHandle | undefined => {
-  let el = ownRoot.parentElement
-  while (el) {
-    const handle = registry.get(el)
-    if (handle) {
-      return handle
-    }
-    el = el.parentElement
+/** 命中原生滚动区时交给浏览器处理，保留其边界传播与 overscroll-behavior 语义。 */
+const hasNativeScroller = (
+  target: EventTarget | null,
+  root: HTMLElement | null,
+  axis?: 'horizontal' | 'vertical',
+): boolean => {
+  if (!(target instanceof Element)) {
+    return false
   }
-  return undefined
+  for (let node: Element | null = target; node && node !== root; node = node.parentElement) {
+    const horizontal = axis !== 'vertical' && node.scrollWidth > node.clientWidth
+    const vertical = axis !== 'horizontal' && node.scrollHeight > node.clientHeight
+    if (horizontal || vertical) {
+      const style = globalThis.getComputedStyle(node)
+      const scrollable = /^(?:auto|scroll|overlay)$/
+      if (
+        (horizontal && scrollable.test(style.overflowX || style.overflow)) ||
+        (vertical && scrollable.test(style.overflowY || style.overflow))
+      ) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
-export type { ScrollChainHandle }
+/** 可拖动子控件或原生滚动容器自行处理，不把事件重复交给外层。 */
+const canStartGesture = (core: ScrollViewCore, event: Event, kind: 'touch' | 'pen'): boolean => {
+  if (isInputClaimed(event) || isInputIgnored(core, kind)) {
+    return false
+  }
+  if (
+    !core.canScrollHorizontal() &&
+    !core.canScrollVertical() &&
+    core.props.zoomMode !== 'enabled'
+  ) {
+    return false
+  }
+  if (
+    event.target instanceof Element &&
+    event.target.closest('.fui-scrollview__scrollbar,input[type="range"],[role="slider"]')
+  ) {
+    return false
+  }
+  // 触摸的首帧位移才会给出主轴。触摸适配层会按原生区实际可滚动的轴决定归属。
+  return kind === 'touch' || !hasNativeScroller(event.target, core.viewportEl.value)
+}
+
+/** Pointer / Touch 的屏幕坐标转换为视口内 CSS 坐标（外层可能应用了缩放）。 */
+const viewportPoint = (viewport: HTMLElement, client: ClientPoint): ClientPoint => {
+  const rect = viewport.getBoundingClientRect()
+  return {
+    x: (client.x - rect.left) * ((rect.width && viewport.clientWidth / rect.width) || 1),
+    y: (client.y - rect.top) * ((rect.height && viewport.clientHeight / rect.height) || 1),
+  }
+}
+
+const createScrollChain = <Handle>() => {
+  const registry = new WeakMap<HTMLElement, Handle>()
+  const register = (root: HTMLElement, handle: Handle): void => {
+    registry.set(root, handle)
+  }
+  const unregister = (root: HTMLElement): void => {
+    registry.delete(root)
+  }
+  const parent = (root: HTMLElement | null): Handle | undefined => {
+    let ancestor = root?.parentElement
+    while (ancestor) {
+      const handle = registry.get(ancestor)
+      if (handle) {
+        return handle
+      }
+      ancestor = ancestor.parentElement
+    }
+    return undefined
+  }
+  return { register, unregister, parent }
+}
+
+const {
+  parent: findParentScroller,
+  register: registerScrollChain,
+  unregister: unregisterScrollChain,
+} = createScrollChain<ScrollChainHandle>()
+
+export type { ClientPoint, ScrollChainHandle }
 export {
-  claimWheelEvent,
+  canStartGesture,
+  claimInput,
+  createScrollChain,
   findParentScroller,
-  isWheelEventClaimed,
+  hasNativeScroller,
+  isInputClaimed,
+  isInputIgnored,
   registerScrollChain,
   unregisterScrollChain,
+  viewportPoint,
 }

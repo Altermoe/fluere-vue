@@ -244,8 +244,10 @@ export type {
   FluereSliderProps,
   FluereSliderTickPlacement,
 } from './src/slider/types'
+export type { ScrollSnapPoint, ZoomSnapPoint } from './src/scrollview/snap-points'
 export type {
   FluereScrollViewProps,
+  ScrollingControllerSlot,
   ScrollingAgentBringIntoViewDetail,
   ScrollingAgentScrollDetail,
   ScrollingAgentSettledDetail,

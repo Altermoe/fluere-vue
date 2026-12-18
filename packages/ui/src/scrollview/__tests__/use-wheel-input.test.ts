@@ -11,7 +11,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import { WHEEL_LINE_HEIGHT } from '../constants'
-import { claimWheelEvent, registerScrollChain } from '../scroll-chain'
+import { claimInput, registerScrollChain } from '../scroll-chain'
 import { useAnimation } from '../use-animation'
 import { useInertia } from '../use-inertia'
 import { useScrollApi } from '../use-scroll-api'
@@ -113,7 +113,7 @@ describe('useWheelInput · 滚轮滚动（统一缓动驱动）', () => {
     wheel.onWheel(event)
     expect(event.preventDefault).toHaveBeenCalled()
     expect(animation.getScrollTarget().y).toBe(800) // 本视图消化 100
-    // auto：到极限不向外层扩散（对齐 WinUI 3），剩余 100 被吞掉
+    // auto：到极限不向外层扩散（Web 约定），剩余 100 被吞掉
     expect(parentHandle.chainScrollBy).not.toHaveBeenCalled()
     clock.dispose()
     unmount()
@@ -193,7 +193,7 @@ describe('useWheelInput · 滚轮滚动（统一缓动驱动）', () => {
     core.viewportHeight.value = 200
 
     const event = wheelEvent({ deltaY: 120 })
-    claimWheelEvent(event) // 模拟更近的后代 ScrollView 已接管
+    claimInput(event) // 模拟更近的后代 ScrollView 已接管
     wheel.onWheel(event)
     expect(event.preventDefault).not.toHaveBeenCalled()
     clock.dispose()
@@ -248,6 +248,25 @@ describe('useWheelInput · reduced-motion 直通', () => {
 })
 
 describe('useWheelInput · 打断进行中的滚动', () => {
+  it.each([0, 64])('长距离滚动启动 %dms 后反向，从当前偏移接管', (elapsed) => {
+    const clock = installRafClock()
+    const { result, unmount } = mountWheel()
+    const { core, api, wheel, animation } = result
+    core.extentHeight.value = 5200
+    core.viewportHeight.value = 200
+    api.scrollTo(0, 5000)
+    clock.run(elapsed)
+    const visible = core.offsetY.value
+    wheel.onWheel(wheelEvent({ deltaY: -100 }))
+    expect(animation.getScrollTarget().y).toBe(Math.max(0, visible - 100))
+    clock.run(16)
+    expect(core.offsetY.value).toBeLessThanOrEqual(visible)
+    clock.run(2000)
+    expect(core.offsetY.value).toBe(Math.max(0, visible - 100))
+    unmount()
+    clock.dispose()
+  })
+
   it('完全停止后重新滚轮：首帧不会朝反方向抖动', () => {
     const clock = installRafClock()
     const { result, unmount } = mountWheel()
@@ -309,7 +328,7 @@ describe('useWheelInput · 打断进行中的滚动', () => {
 })
 
 describe('useWheelInput · Ctrl/⌘+滚轮缩放', () => {
-  it('以指针为缩放中心发出 zoomBy（带动画）', () => {
+  it('以指针为缩放中心发出 zoomTo（带动画）', () => {
     const clock = installRafClock()
     const { result, unmount } = mountWheel({ zoomMode: 'enabled' })
     const { core, wheel } = result
@@ -330,11 +349,187 @@ describe('useWheelInput · Ctrl/⌘+滚轮缩放', () => {
       centerPoint: { x: 100, y: 50 }, // 110-10 / 70-20
       startZoomFactor: 1,
       endZoomFactor: 1.2, // WHEEL_ZOOM_FACTOR_STEP ** (100/100)
+      duration: 50,
       correlationId: expect.any(Number),
     })
     clock.run(2000)
     expect(core.zoomFactor.value).toBe(1.2)
     clock.dispose()
     unmount()
+  })
+})
+
+describe('滚轮 · 目标累加与吸附', () => {
+  it('两个短增量按首个增量前的目标吸附，避免大间距下反复吸回原点', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const clock = installRafClock()
+    const { result, unmount } = mountWheel({
+      horizontalSnapPoints: [0, 500],
+      verticalSnapPoints: [0, 500],
+    })
+    const { core, wheel, animation } = result
+    try {
+      core.extentHeight.value = 2000
+      core.extentWidth.value = 2000
+      core.viewportHeight.value = 200
+      core.viewportWidth.value = 200
+      for (const delta of [25, -25]) {
+        const from = core.offsetY.value
+        wheel.onWheel(wheelEvent({ deltaX: delta, deltaY: delta }))
+        vi.advanceTimersByTime(80)
+        wheel.onWheel(wheelEvent({ deltaX: delta, deltaY: delta }))
+        vi.advanceTimersByTime(80)
+        const raw = from + delta * 2
+        expect(animation.getScrollTarget()).toEqual({ x: raw, y: raw })
+        vi.advanceTimersByTime(80)
+        clock.run(2000)
+        expect(core.offsetY.value).toBe(delta > 0 ? 500 : 0)
+        expect(core.offsetX.value).toBe(core.offsetY.value)
+      }
+    } finally {
+      unmount()
+      clock.dispose()
+      vi.useRealTimers()
+    }
+  })
+  it('短缩放冲量可离开起点，随后发出的滚动命令会使旧缩放吸附失效', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const clock = installRafClock()
+    const { result, unmount } = mountWheel({ zoomMode: 'enabled', zoomSnapPoints: [1, 2, 3] })
+    const { core, wheel, api } = result
+    try {
+      core.extentHeight.value = 2000
+      core.viewportHeight.value = 200
+      core.setElement('viewportEl', makeRectElement({ width: 300, height: 200 }))
+      const zoom = { deltaY: -100, ctrlKey: true, clientX: 100, clientY: 50 }
+      wheel.onWheel(wheelEvent(zoom))
+      wheel.onWheel(wheelEvent(zoom))
+      vi.advanceTimersByTime(250)
+      clock.run(2000)
+      expect(core.zoomFactor.value).toBe(2)
+      wheel.onWheel(wheelEvent(zoom))
+      clock.run(100)
+      api.scrollTo(0, 600)
+      vi.advanceTimersByTime(250)
+      clock.run(2000)
+      expect(core.zoomFactor.value).toBeCloseTo(2.4)
+      expect(core.offsetY.value).toBe(600)
+    } finally {
+      unmount()
+      clock.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('同帧的两次缩放按乘法累计，嵌套缩放下按局部坐标定位指针', () => {
+    const clock = installRafClock()
+    const {
+      result: { core, wheel },
+      unmount,
+    } = mountWheel({ zoomMode: 'enabled' })
+    core.extentWidth.value = 2000
+    core.extentHeight.value = 2000
+    core.viewportWidth.value = 300
+    core.viewportHeight.value = 200
+    core.setElement(
+      'viewportEl',
+      makeRectElement(
+        { left: 10, top: 20, width: 600, height: 400 },
+        { clientWidth: 300, clientHeight: 200 },
+      ),
+    )
+    core.zoomFactor.value = 2
+    for (let i = 0; i < 2; i++) {
+      wheel.onWheel(wheelEvent({ deltaY: -100, ctrlKey: true, clientX: 210, clientY: 120 }))
+    }
+    clock.run(2000)
+    expect(core.zoomFactor.value).toBeCloseTo(2 * 1.2 * 1.2)
+    expect(core.offsetX.value).toBeCloseTo(44)
+    expect(core.offsetY.value).toBeCloseTo(22)
+    unmount()
+    clock.dispose()
+  })
+  it('Ctrl+滚轮未启用缩放时放行，不当作页面滚动', () => {
+    const {
+      result: { core, wheel },
+      unmount,
+    } = mountWheel()
+    core.extentHeight.value = 2000
+    core.viewportHeight.value = 200
+    const event = wheelEvent({ deltaY: 50, ctrlKey: true })
+    wheel.onWheel(event)
+    expect(event.preventDefault).not.toHaveBeenCalled()
+    expect(core.interactionState.value).toBe('idle')
+    unmount()
+  })
+  it('RTL 下滚轮与滚动链共用物理方向，逻辑偏移增长朝左', () => {
+    const clock = installRafClock()
+    const {
+      result: { core, wheel },
+      unmount,
+    } = mountWheel()
+    core.isRtl = () => true
+    core.extentWidth.value = 2000
+    core.viewportWidth.value = 200
+    wheel.onWheel(wheelEvent({ deltaX: -80 }))
+    clock.run(2000)
+    expect(core.offsetX.value).toBe(80)
+    unmount()
+    clock.dispose()
+  })
+
+  it('连续小增量按目标累加并延迟吸附，新的程序化滚动不能被旧定时器覆盖', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const clock = installRafClock()
+    const {
+      result: { core, wheel, api, animation },
+      unmount,
+    } = mountWheel({ verticalSnapPoints: [0, 100, 200] })
+    try {
+      core.extentHeight.value = 2000
+      core.viewportHeight.value = 200
+      wheel.onWheel(wheelEvent({ deltaY: 30 }))
+      vi.advanceTimersByTime(80)
+      wheel.onWheel(wheelEvent({ deltaY: 35 }))
+      vi.advanceTimersByTime(80)
+      expect(animation.getScrollTarget().y).toBe(65)
+      vi.advanceTimersByTime(80)
+      clock.run(2000)
+      expect(core.offsetY.value).toBe(100)
+      wheel.onWheel(wheelEvent({ deltaY: 80 }))
+      api.scrollTo(0, 120, { snapPointsMode: 'ignore' })
+      vi.advanceTimersByTime(250)
+      clock.run(2000)
+      expect(core.offsetY.value).toBe(120)
+    } finally {
+      unmount()
+      clock.dispose()
+      vi.useRealTimers()
+    }
+  })
+  it('滚轮缩放结束后才按最后指针位置吸附', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const clock = installRafClock()
+    const {
+      result: { core, wheel, animation },
+      unmount,
+    } = mountWheel({ zoomMode: 'enabled', zoomSnapPoints: [1, 1.5] })
+    try {
+      core.extentHeight.value = 2000
+      core.viewportHeight.value = 200
+      core.setElement('viewportEl', makeRectElement({ width: 300, height: 200 }))
+      for (let i = 0; i < 2; i++) {
+        wheel.onWheel(wheelEvent({ deltaY: -100, ctrlKey: true, clientX: 100, clientY: 50 }))
+      }
+      expect(animation.getZoomTarget()).toBeCloseTo(1.44)
+      vi.advanceTimersByTime(250)
+      clock.run(2000)
+      expect(core.zoomFactor.value).toBeCloseTo(1.5)
+      expect(core.offsetY.value).toBeCloseTo(25)
+    } finally {
+      unmount()
+      clock.dispose()
+      vi.useRealTimers()
+    }
   })
 })

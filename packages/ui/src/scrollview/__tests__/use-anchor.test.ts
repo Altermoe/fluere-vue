@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest'
-import { toRaw } from 'vue'
+import { nextTick, toRaw } from 'vue'
 import { useAnchor } from '../use-anchor'
 import { makeCore, makeRectElement } from './helpers'
 
@@ -97,5 +97,179 @@ describe('useAnchor', () => {
     anchor.unregisterAnchorCandidate(el as never)
     anchor.selectAnchor()
     expect(core.currentAnchor.value).toBeUndefined()
+  })
+
+  it('只比较与视口相交的有效内容后代，距离按两端平方和计算，平局时取最后一个', () => {
+    const { core, anchor } = makeAnchor()
+    core.setElement('viewportEl', makeViewport())
+    // 两个窄条的中心虽离锚点较远，两端平方和仍小于铺满整个视口的元素。
+    const large = makeRectElement({ top: 0, width: 100, height: 200 })
+    const first = makeRectElement({ top: 110, width: 100, height: 10 })
+    const last = makeRectElement({ top: 80, width: 100, height: 10 })
+    const outside = makeRectElement({ left: 310, top: 95, width: 100, height: 10 })
+    const foreign = makeRectElement({ top: 95, width: 100, height: 10 })
+    core.setElement(
+      'contentEl',
+      makeRectElement(
+        {},
+        {
+          querySelectorAll: () => [],
+          contains: (element: unknown) => element !== foreign,
+        },
+      ),
+    )
+    for (const el of [large, first, last, outside, foreign, makeRectElement({ top: 100 })]) {
+      anchor.registerAnchorCandidate(el as never)
+    }
+    anchor.selectAnchor()
+    expect(toRaw(core.currentAnchor.value)).toBe(last)
+  })
+
+  it('允许回调显式指定内容中的锚点，元素注销后立即移除引用', () => {
+    const { core, anchor } = makeAnchor()
+    core.setElement('viewportEl', makeViewport())
+    const item = makeRectElement({ top: 250, width: 100, height: 40 })
+    core.events.anchorRequested.mockImplementationOnce((args) => {
+      args.anchorElement = item
+    })
+    anchor.selectAnchor()
+    expect(toRaw(core.currentAnchor.value)).toBe(item)
+    anchor.unregisterAnchorCandidate(item as never)
+    expect(core.currentAnchor.value).toBeUndefined()
+  })
+
+  it('同一批注册和滚动只在停稳时重新选择，滚动期间不重复扫描候选', async () => {
+    const { core, anchor } = makeAnchor()
+    core.setElement('viewportEl', makeViewport())
+    const scan = vi.fn(() => [])
+    core.setElement(
+      'contentEl',
+      makeRectElement(
+        {},
+        {
+          querySelectorAll: scan,
+          contains: () => true,
+        },
+      ),
+    )
+    const candidate = makeRectElement({ top: 95, width: 100, height: 10 })
+    anchor.registerAnchorCandidate(candidate as never)
+    anchor.registerAnchorCandidate(candidate as never)
+    await nextTick()
+    expect(toRaw(core.currentAnchor.value)).toBe(candidate)
+    core.interactionState.value = 'animation'
+    for (const offset of [10, 20, 30]) {
+      core.offsetY.value = offset
+      await nextTick()
+    }
+    expect(core.events.anchorRequested).toHaveBeenCalledTimes(1)
+    core.interactionState.value = 'idle'
+    await nextTick()
+    expect(core.events.anchorRequested).toHaveBeenCalledTimes(2)
+    expect(scan).toHaveBeenCalledTimes(1)
+  })
+
+  it('滚动后在尾部追加内容不会依照旧屏幕位置把偏移从 500 拉回 0', () => {
+    const { core, anchor } = makeAnchor()
+    core.viewportHeight.value = 200
+    core.extentHeight.value = 1000
+    core.setElement('viewportEl', makeViewport())
+    const candidate = makeRectElement({ top: 90, width: 100, height: 20 })
+    const content = makeRectElement(
+      {},
+      {
+        querySelectorAll: () => [candidate],
+        contains: () => true,
+      },
+    )
+    core.setElement('contentEl', content)
+    anchor.selectAnchor()
+    core.offsetY.value = 500
+    core.extentHeight.value += 50
+    content.getBoundingClientRect = makeRectElement({ top: -500 }).getBoundingClientRect
+    candidate.getBoundingClientRect = makeRectElement({
+      top: -410,
+      width: 100,
+      height: 20,
+    }).getBoundingClientRect
+    anchor.reAnchor()
+    expect(core.offsetY.value).toBe(500)
+    expect(core.events.viewChanged).not.toHaveBeenCalled()
+  })
+
+  it('缩放后，元素变高和视口缩小均按锚点比例补偿', () => {
+    const { core, anchor } = makeAnchor()
+    core.zoomFactor.value = 2
+    core.extentHeight.value = 1000
+    core.viewportHeight.value = 200
+    core.setElement('viewportEl', makeViewport())
+    const item = makeRectElement({ top: 80, width: 100, height: 40 })
+    anchor.registerAnchorCandidate(item as never)
+    anchor.selectAnchor()
+    // 元素在屏幕上的高度增加 40，视口高度缩小 60，中心点之差增加 50。
+    item.getBoundingClientRect = makeRectElement({
+      top: 80,
+      width: 100,
+      height: 80,
+    }).getBoundingClientRect
+    core.viewportHeight.value = 140
+    anchor.reAnchor()
+    expect(core.offsetY.value).toBe(50)
+    item.getBoundingClientRect = makeRectElement({
+      top: 30,
+      width: 100,
+      height: 80,
+    }).getBoundingClientRect
+    anchor.reAnchor()
+    expect(core.offsetY.value).toBe(50)
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it('嵌套在双倍缩放的外层中，按本级视口像素补偿锚点', () => {
+    const { core, anchor } = makeAnchor()
+    core.extentHeight.value = 1000
+    core.viewportHeight.value = 200
+    core.setElement(
+      'viewportEl',
+      makeRectElement({ width: 600, height: 400 }, { clientWidth: 300, clientHeight: 200 }),
+    )
+    const item = makeRectElement({ top: 80, width: 100, height: 40 })
+    anchor.registerAnchorCandidate(item as never)
+    anchor.selectAnchor()
+    item.getBoundingClientRect = makeRectElement({
+      top: 180,
+      width: 100,
+      height: 40,
+    }).getBoundingClientRect
+    anchor.reAnchor()
+    expect(core.offsetY.value).toBe(50)
+  })
+
+  it('RTL 从内容右端计算水平锚点，左端扩展后不抵消原偏移', () => {
+    const { core, anchor } = makeAnchor({
+      horizontalAnchorRatio: 0.5,
+      verticalAnchorRatio: Number.NaN,
+    })
+    vi.spyOn(core, 'isRtl').mockReturnValue(true)
+    core.extentWidth.value = 900
+    core.viewportWidth.value = 300
+    core.offsetX.value = 100
+    core.setElement('viewportEl', makeViewport())
+    const item = makeRectElement({ left: 100, width: 100, height: 10 })
+    core.setElement(
+      'contentEl',
+      makeRectElement(
+        { left: 100, width: 300 },
+        {
+          contains: () => true,
+          querySelectorAll: () => [item],
+        },
+      ),
+    )
+    anchor.selectAnchor()
+    core.extentWidth.value += 50
+    anchor.reAnchor()
+    expect(core.offsetX.value).toBe(100)
+    expect(core.events.viewChanged).not.toHaveBeenCalled()
   })
 })

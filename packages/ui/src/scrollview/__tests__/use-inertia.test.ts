@@ -45,9 +45,86 @@ describe('useInertia', () => {
       decayY: 0.95,
       emitCompletion: false,
     })
-    clock.run(2000)
+    clock.step(32)
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(1)
     expect(core.offsetY.value).toBe(100)
     expect(core.interactionState.value).toBe('idle')
+    inertia.startInertia({ velocityX: 0, velocityY: 500, decayX: 0.95, decayY: 0.95 })
+    clock.run(2000)
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(1)
+    expect(core.events.scrollCompleted).toHaveBeenCalledTimes(1)
+    clock.dispose()
+    dispose()
+  })
+
+  it('由两轴的自然终点选择固定与重复吸附点，末帧平滑到位并提交视图', () => {
+    const clock = installRafClock()
+    const { core, inertia, dispose } = makeEngine({
+      props: {
+        horizontalSnapPoints: [100, { value: 400, alignment: 'center' }],
+        verticalSnapPoints: [{ start: 0, end: 2000, interval: 200, offset: 0 }],
+      },
+    })
+    core.extentWidth.value = 2000
+    core.extentHeight.value = 2000
+    core.viewportWidth.value = 200
+    core.offsetX.value = 120
+    core.offsetY.value = 1000
+    const frames: number[] = []
+    core.events.viewChanged.mockImplementation(() => frames.push(core.offsetY.value))
+    inertia.startInertia({
+      velocityX: 450,
+      velocityY: -640,
+      decayX: 0.95,
+      decayY: 0.95,
+      emitCompletion: false,
+    })
+    clock.run(100)
+    expect(core.offsetX.value).toBeGreaterThan(120)
+    expect(core.offsetX.value).toBeLessThan(300)
+    expect(core.offsetY.value).toBeGreaterThan(800)
+    expect(core.offsetY.value).toBeLessThan(1000)
+    clock.run(3000)
+    expect(core.interactionState.value).toBe('idle')
+    expect(core.offsetX.value).toBe(300)
+    expect(core.offsetY.value).toBe(800)
+    expect(frames.at(-1)).toBe(800)
+    expect(frames.at(-2)! - 800).toBeGreaterThan(0)
+    expect(frames.at(-2)! - 800).toBeLessThanOrEqual(0.5)
+    expect(core.events.scrollCompleted).not.toHaveBeenCalled()
+    clock.dispose()
+    dispose()
+  })
+
+  it('Add*Velocity 冲量沿输入方向吸附，手势松开仍取自然终点的最近点', () => {
+    const clock = installRafClock()
+    const { core, api, inertia, dispose } = makeEngine({
+      props: { verticalSnapPoints: [0, 350, 700], zoomSnapPoints: [1, 2] },
+    })
+    core.extentHeight.value = 1000
+    core.viewportHeight.value = 300
+    core.offsetY.value = 8
+    const scrollId = api.addScrollVelocity({ x: 0, y: 120 })
+    clock.run(3000)
+    expect(core.offsetY.value).toBe(350)
+    expect(core.events.scrollCompleted).toHaveBeenCalledWith({ correlationId: scrollId })
+
+    core.offsetY.value = 8
+    inertia.startInertia({
+      velocityX: 0,
+      velocityY: 120,
+      decayX: 0.95,
+      decayY: 0.95,
+      emitCompletion: false,
+    })
+    clock.run(3000)
+    expect(core.offsetY.value).toBe(0)
+    expect(core.events.scrollCompleted).toHaveBeenCalledTimes(1)
+
+    const zoomId = api.addZoomVelocity(0.3)
+    clock.run(3000)
+    expect(core.zoomFactor.value).toBe(2)
+    expect(core.events.zoomCompleted).toHaveBeenCalledWith({ correlationId: zoomId })
     clock.dispose()
     dispose()
   })
@@ -108,6 +185,88 @@ describe('useInertia', () => {
     dispose()
   })
 
+  it('从非单位倍率吸附时始终保持缩放中心，含偏移很大的最后一帧', () => {
+    const clock = installRafClock()
+    const { core, inertia, dispose } = makeEngine({ props: { zoomSnapPoints: [1, 1.5, 2] } })
+    core.extentWidth.value = 5000
+    core.extentHeight.value = 5000
+    core.zoomFactor.value = 1.25
+    core.offsetX.value = 2100
+    core.offsetY.value = 1300
+    const frames: number[] = []
+    core.events.viewChanged.mockImplementation(() => {
+      const ratio = core.zoomFactor.value / 1.25
+      expect(core.offsetX.value + 100).toBeCloseTo(2200 * ratio, 6)
+      expect(core.offsetY.value + 60).toBeCloseTo(1360 * ratio, 6)
+      frames.push(core.offsetX.value)
+    })
+    inertia.startInertia({
+      kind: 'zoom',
+      velocityX: 0,
+      velocityY: 0,
+      decayX: 0.95,
+      decayY: 0.95,
+      velocityZ: 1.8,
+      centerX: 100,
+      centerY: 60,
+      correlationId: 21,
+    })
+    clock.run(100)
+    expect(core.zoomFactor.value).toBeGreaterThan(1.25)
+    expect(core.zoomFactor.value).toBeLessThan(2)
+    clock.run(3000)
+    expect(core.interactionState.value).toBe('idle')
+    expect(core.zoomFactor.value).toBe(2)
+    expect(frames.at(-1)).toBe(3420)
+    expect(3420 - frames.at(-2)!).toBeLessThanOrEqual(0.5)
+    expect(core.events.zoomCompleted).toHaveBeenCalledTimes(1)
+    expect(core.events.zoomCompleted).toHaveBeenCalledWith({ correlationId: 21 })
+    clock.dispose()
+    dispose()
+  })
+
+  it.each([0, -1, Number.NaN, Infinity])('异常衰减率 %s 回退且忽略非有限速度', (decay) => {
+    const clock = installRafClock()
+    const { core, inertia, dispose } = makeEngine()
+    core.extentWidth.value = 1000
+    core.extentHeight.value = 1000
+    inertia.startInertia({ velocityX: Infinity, velocityY: 500, decayX: decay, decayY: decay })
+    clock.run(3000)
+    expect(core.offsetX.value).toBe(0)
+    expect(core.offsetY.value).toBeGreaterThan(0)
+    expect(core.offsetY.value).toBeLessThan(1000)
+    expect(core.interactionState.value).toBe('idle')
+    expect(core.events.scrollCompleted).toHaveBeenCalledTimes(1)
+    clock.dispose()
+    dispose()
+  })
+
+  it('全衰减与非有限缩放速度原地完成，缩放撞界在变化帧完成', () => {
+    const clock = installRafClock()
+    const { core, inertia, dispose } = makeEngine({ props: { maxZoomFactor: 1.02 } })
+    const options = {
+      velocityX: 0,
+      velocityY: 0,
+      decayX: 0.95,
+      decayY: 0.95,
+      kind: 'zoom',
+    } as const
+    inertia.startInertia({ ...options, velocityZ: Number.NaN })
+    clock.step()
+    inertia.startInertia({ ...options, velocityZ: 5, decayZ: 1 })
+    clock.step()
+    expect(core.events.viewChanged).not.toHaveBeenCalled()
+    expect(core.events.zoomCompleted).toHaveBeenCalledTimes(2)
+    inertia.startInertia({ ...options, velocityZ: 5, decayZ: 0 })
+    clock.step()
+    expect(core.zoomFactor.value).toBe(1.02)
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(1)
+    expect(core.interactionState.value).toBe('idle')
+    expect(core.events.zoomCompleted).toHaveBeenCalledTimes(3)
+    clock.dispose()
+    dispose()
+  })
+
   it('cancelInertia 取消并（如配置了）补发 completed', () => {
     const clock = installRafClock()
     const { core, inertia, dispose } = makeEngine()
@@ -147,7 +306,8 @@ describe('useInertia', () => {
     })
     let previous = core.offsetY.value
     clock.step(-8)
-    expect(core.offsetY.value).toBeGreaterThanOrEqual(previous)
+    expect(core.offsetY.value).toBe(previous)
+    expect(core.events.viewChanged).not.toHaveBeenCalled()
 
     for (let i = 0; i < 30; i += 1) {
       clock.step()
@@ -179,11 +339,10 @@ describe('useInertia', () => {
     // 惯性被立即打断并补发其 completed（不是等它自然滑停）
     expect(core.events.scrollCompleted).toHaveBeenCalledWith({ correlationId: 9 })
 
-    // 惯性若未被停住，会一直把 offset 顶在目标之外，滚动驱动因差值始终超过收敛
-    // 阈值而无法结束（interactionState 停在 'animation'）
-    clock.run(800)
+    // 离散滚动最长 1000 ms，完成后旧惯性也不能继续推动视图。
+    clock.run(1000)
     expect(core.interactionState.value).toBe('idle')
-    expect(core.offsetY.value).toBeLessThanOrEqual(400)
+    expect(core.offsetY.value).toBe(400)
     clock.run(1000)
     expect(core.offsetY.value).toBe(400)
     clock.dispose()

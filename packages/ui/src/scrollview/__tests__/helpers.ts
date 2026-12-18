@@ -29,9 +29,13 @@ import type { ScrollApi } from '../use-scroll-api'
 import type { ScrollBars } from '../use-scroll-bars'
 
 const DEFAULT_PROPS: ResolvedScrollViewProps = {
+  horizontalSnapPoints: [],
+  verticalSnapPoints: [],
+  zoomSnapPoints: [],
+  xyFocusKeyboardNavigation: false,
   contentOrientation: 'vertical',
-  horizontalScrollMode: 'enabled',
-  verticalScrollMode: 'enabled',
+  horizontalScrollMode: 'auto',
+  verticalScrollMode: 'auto',
   horizontalScrollBarVisibility: 'auto',
   verticalScrollBarVisibility: 'auto',
   horizontalScrollChainMode: 'auto',
@@ -43,8 +47,8 @@ const DEFAULT_PROPS: ResolvedScrollViewProps = {
   ignoredInputKinds: [],
   minZoomFactor: 0.1,
   maxZoomFactor: 10,
-  horizontalAnchorRatio: Number.NaN,
-  verticalAnchorRatio: Number.NaN,
+  horizontalAnchorRatio: 0,
+  verticalAnchorRatio: 0,
   background: undefined,
   tabIndex: 0,
   label: undefined,

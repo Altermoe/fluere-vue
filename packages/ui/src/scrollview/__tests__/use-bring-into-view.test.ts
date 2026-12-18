@@ -4,14 +4,15 @@
  * 边界钳制，以及 bring-into-view 事件可取消。
  */
 
-import { describe, expect, it } from 'vitest'
-import { useBringIntoView } from '../use-bring-into-view'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import type { ScrollingBringingIntoViewEventArgs } from '../types'
+import { focusPageTarget, useBringIntoView } from '../use-bring-into-view'
 import { installRafClock, makeEngine, makeRectElement } from './helpers'
 
 const makeBiv = () => {
-  const { core, animation, inertia, dispose } = makeEngine()
+  const { core, animation, inertia, api, dispose } = makeEngine()
   const biv = useBringIntoView(core, animation)
-  return { core, animation, inertia, biv, dispose }
+  return { core, animation, inertia, api, biv, dispose }
 }
 
 const setViewport = (core: { setElement: (name: 'viewportEl', el: unknown) => void }): void => {
@@ -239,5 +240,123 @@ describe('useBringIntoView · 焦点跟随滚动（BringIntoViewOnFocusChange）
     expect(() => biv.onFocusIn({ target: null } as unknown as FocusEvent)).not.toThrow()
     expect(core.events.bringIntoView).not.toHaveBeenCalled()
     dispose()
+  })
+})
+
+describe('useBringIntoView · 几何、事件与嵌套', () => {
+  const setup = () => {
+    const { core, animation, api, biv, dispose } = makeBiv()
+    onTestFinished(dispose)
+    core.extentWidth.value = 1200
+    core.extentHeight.value = 1200
+    core.viewportWidth.value = 300
+    core.viewportHeight.value = 200
+    setViewport(core)
+    return { core, animation, api, biv }
+  }
+
+  it('大元素覆盖视口时保持原位置，只有一侧露出时选移动距离最短的一端', () => {
+    const { core, biv } = setup()
+    core.offsetY.value = 500
+    const options = { animationMode: 'disabled' } as const
+    biv.bringIntoView(makeRectElement({ top: -160, height: 400 }) as never, options)
+    expect(core.offsetY.value).toBe(500)
+    biv.bringIntoView(makeRectElement({ top: -250, height: 400 }) as never, options)
+    expect(core.offsetY.value).toBe(450)
+    biv.bringIntoView(makeRectElement({ top: 80, height: 400 }) as never, options)
+    expect(core.offsetY.value).toBe(530)
+  })
+
+  it('RTL 从右向左增加偏移，消除外层缩放但不重复除以自身 zoomFactor', () => {
+    const { core, biv } = setup()
+    core.isRtl = () => true
+    core.zoomFactor.value = 1.5
+    core.setElement('viewportEl', makeRectElement({ left: 100, top: 100, width: 600, height: 400 }))
+    const target = makeRectElement({ left: 40, top: 500, width: 60, height: 60 })
+    biv.bringIntoView(target as never, { animationMode: 'disabled' })
+    expect(core.offsetX.value).toBe(30)
+    expect(core.offsetY.value).toBe(30)
+  })
+
+  it('事件可改写偏移，越界值钳制，非有限值回退，减少动画时直接完成同一 ID', () => {
+    const { core, animation, biv } = setup()
+    const resolve = vi.spyOn(animation, 'resolveAnimationMode').mockReturnValue('disabled')
+    core.events.bringIntoView.mockImplementation((args: ScrollingBringingIntoViewEventArgs) => {
+      args.targetHorizontalOffset = 5000
+      args.targetVerticalOffset = Number.NaN
+    })
+    const target = makeRectElement({ left: 0, top: 500, width: 30, height: 50 })
+    const id = biv.bringIntoView(target as never)
+    expect(resolve).toHaveBeenCalledWith('auto')
+    expect(core.offsetX.value).toBe(900)
+    expect(core.offsetY.value).toBe(350)
+    expect(core.events.scrollAnimationStarting).not.toHaveBeenCalled()
+    expect(core.events.scrollCompleted).toHaveBeenCalledExactlyOnceWith({ correlationId: id })
+  })
+
+  it('默认忽略吸附，显式启用时沿用程序化滚动规则', () => {
+    const { core, biv } = setup()
+    core.snapY = () => 400
+    const target = makeRectElement({ left: 0, top: 500, width: 30, height: 50 })
+    biv.bringIntoView(target as never, { animationMode: 'disabled' })
+    expect(core.offsetY.value).toBe(350)
+    core.offsetY.value = 0
+    biv.bringIntoView(target as never, { animationMode: 'disabled', snapPointsMode: 'default' })
+    expect(core.offsetY.value).toBe(400)
+  })
+
+  it('取消新请求保留正在运行的动画，并分别完成两个 ID', () => {
+    const clock = installRafClock()
+    onTestFinished(clock.dispose)
+    const { core, animation, biv } = setup()
+    const first = biv.bringIntoView(makeRectElement({ top: 500, height: 50 }) as never)
+    core.events.bringIntoView.mockImplementation((args: ScrollingBringingIntoViewEventArgs) => {
+      args.cancel = true
+    })
+    const second = biv.bringIntoView(makeRectElement({ top: 900, height: 50 }) as never)
+    expect(animation.getScrollTarget().y).toBe(350)
+    expect(core.events.scrollCompleted).toHaveBeenCalledExactlyOnceWith({ correlationId: second })
+    clock.run(2000)
+    expect(core.offsetY.value).toBe(350)
+    expect(core.events.scrollCompleted).toHaveBeenLastCalledWith({ correlationId: first })
+  })
+
+  it('手柄翻页后的移焦不打断本层动画，向外层传递最终可见区域', () => {
+    const clock = installRafClock()
+    onTestFinished(clock.dispose)
+    const inner = setup()
+    const outer = setup()
+    const element = makeRectElement({ left: 20, top: 350, width: 20, height: 20 })
+    const event = { target: element } as unknown as FocusEvent
+    element.focus = () => {
+      inner.biv.onFocusIn(event)
+      outer.biv.onFocusIn(event)
+    }
+    setViewportContaining(inner.core, element)
+    setViewportContaining(outer.core, element)
+    inner.api.scrollTo(0, 200)
+    focusPageTarget(inner.core, element as never)
+    expect(inner.core.events.bringIntoView).not.toHaveBeenCalled()
+    clock.run(2000)
+    expect(inner.core.offsetY.value).toBe(200)
+    expect(outer.core.offsetY.value).toBe(0)
+  })
+
+  it('嵌套焦点事件向外投影内层动画终点，外层不按旧坐标重复滚动', () => {
+    const clock = installRafClock()
+    onTestFinished(clock.dispose)
+    const inner = setup()
+    const outer = setup()
+    const focused = makeRectElement({ left: 20, top: 500, width: 20, height: 20 })
+    setViewportContaining(inner.core, focused)
+    setViewportContaining(outer.core, focused)
+    const event = { target: focused } as unknown as FocusEvent
+    inner.biv.onFocusIn(event)
+    outer.biv.onFocusIn(event)
+    expect(inner.animation.getScrollTarget().y).toBe(328)
+    expect(outer.core.events.scrollAnimationStarting).not.toHaveBeenCalled()
+    clock.run(2000)
+    expect(inner.core.offsetY.value).toBe(328)
+    expect(outer.core.offsetY.value).toBe(0)
   })
 })

@@ -1,58 +1,51 @@
 /**
- * 滚动条输入：拖拽拇指定位 / 点击轨道翻页 / 两端步进按钮（可长按连续滚动）。
- *
- * 拇指几何的视觉渲染在 use-scroll-bars 中响应式维护；本模块只负责交互：
- * 按下时按「几何位置」判定命中对象（滑块 → 拖拽，端点按钮 → 步进，其余 →
- * 翻页），不依赖 event.target 的绘制层级判定，避免滑块伪元素 / 相邻按钮导致的
- * 误判；拖拽期间把指针位置换算为目标 offset 并提交视图。步进按钮沿所在轴按
- * SCROLLBAR_STEP 逐步滚动，长按超过 SCROLLBAR_REPEAT_DELAY 后进入连续步进。
+ * 对照 microsoft-ui-xaml winui3/release/2.7.1-experimental（b237d09）：
+ * - src/controls/dev/ScrollView/ScrollBarController.cpp#SetValues：LargeChange 是整页，
+ *   SmallChange 是视口的 1/8，至少 1。两项均按所在轴当前视口重算。
+ * - src/controls/dev/CommonStyles/ScrollBar_themeresources.xaml：步进与轨道都使用
+ *   RepeatButton，Interval = 50。src/dxaml/xcp/components/DependencyObject/
+ *   DependencyProperty.cpp 的 Delay 默认为 500，dxaml/lib/RepeatButton_Partial.cpp
+ *   在按下和第一个计时点都触发，后续仅在指针留在原按钮上时继续。
+ * - src/dxaml/xcp/dxaml/lib/ScrollBar_Partial.cpp#OnThumbDragDelta：
+ *   用指针相对按下位置的差值映射偏移，过界时保留抓取点，回到原位不跳变。
  */
 /* oxlint-disable max-statements, max-params, no-ternary, no-magic-numbers --
- * 滚动条交互属于 FluereScrollView 的复杂输入流程（对齐 WinUI 3 ScrollView）：
- * 拇指几何 / 翻页回退的结构性 0/1 字面量，以及组合各子引擎的 5 参工厂签名，
- * 强行套用结构风格规则会把单次拖拽流程拆成碎片。
- */
-import { onScopeDispose } from 'vue'
-import {
-  MIN_THUMB_TRAVEL,
-  PAGE_SCROLL_MARGIN,
-  PRIMARY_BUTTON,
-  SCROLLBAR_REPEAT_DELAY,
-  SCROLLBAR_REPEAT_INTERVAL,
-  SCROLLBAR_STEP,
-} from './constants'
+ * 两轴共用一套手势处理，-1/1 代表方向，结构性 0 代表行程边界。 */
+import { onScopeDispose, watch } from 'vue'
+import { PRIMARY_BUTTON } from './constants'
 import type { ScrollViewCore } from './core'
 import type { AnimationEngine } from './use-animation'
 import type { InertiaEngine } from './use-inertia'
 import type { ScrollApi } from './use-scroll-api'
-import { thumbTravelInset } from './use-scroll-bars'
-import type { ScrollBarAxis, ScrollBars } from './use-scroll-bars'
+import { thumbTravelInset, type ScrollBarAxis, type ScrollBars } from './use-scroll-bars'
 
-/** 步进方向：-1 减小偏移（向上 / 向左），+1 增大偏移（向下 / 向右） */
 type StepDirection = -1 | 1
+type ScrollbarInput = ReturnType<typeof useScrollbarInput>
+const REPEAT_DELAY = 500
+const REPEAT_INTERVAL = 50
+const VIEWPORT_TO_SMALL_CHANGE = 8
 
-/** 滚动条输入层暴露给模板的对象 */
-interface ScrollbarInput {
-  onVBarPointerDown: (event: PointerEvent) => void
-  onHBarPointerDown: (event: PointerEvent) => void
-  onThumbPointerMove: (event: PointerEvent) => void
-  /** 滚动条命中区抬起 / 取消 / 失去捕获：结束拇指拖拽与步进按钮长按 */
-  onBarPointerUp: (event: PointerEvent) => void
-  /** 轨道两端步进按钮按下：先步进一次，再启动长按连续滚动 */
-  onStepPointerDown: (axis: ScrollBarAxis, direction: StepDirection, event: PointerEvent) => void
-}
-
-interface ThumbDragState {
+interface ThumbDrag {
   axis: ScrollBarAxis
   pointerId: number
-  grabOffset: number
+  origin: number
+  offset: number
 }
 
-/** 步进按钮长按状态（首次延迟计时器 + 连续步进计时器） */
-interface StepRepeatState {
+interface Repeat {
+  axis: ScrollBarAxis
   pointerId: number
-  delayTimer: ReturnType<typeof setTimeout> | undefined
-  repeatTimer: ReturnType<typeof setInterval> | undefined
+  /** 按钮和轨道方向均为屏幕方向，RTL 在提交目标时转换。 */
+  direction: StepDirection
+  button: HTMLElement | undefined
+  clientX: number
+  clientY: number
+}
+
+// 滚动条可能随外层 ScrollView 一起缩放，屏幕指针坐标要与布局尺寸使用同一比例。
+const barScale = (axis: ScrollBarAxis, bar: HTMLElement, rect: DOMRect): number => {
+  const size = axis === 'vertical' ? bar.clientHeight : bar.clientWidth
+  return size ? (axis === 'vertical' ? rect.height : rect.width) / size : 1
 }
 
 const useScrollbarInput = (
@@ -61,197 +54,130 @@ const useScrollbarInput = (
   api: ScrollApi,
   animation: AnimationEngine,
   inertia: InertiaEngine,
-): ScrollbarInput => {
-  const {
-    vBarEl,
-    vThumbEl,
-    hBarEl,
-    hThumbEl,
-    viewportWidth,
-    viewportHeight,
-    scrollableWidth,
-    scrollableHeight,
-    offsetX,
-    offsetY,
-    clampX,
-    clampY,
-    commitView,
-    nextId,
-    setState,
-  } = core
+) => {
+  let drag: ThumbDrag | undefined = undefined
+  let repeat: Repeat | undefined = undefined
+  let timer: ReturnType<typeof setTimeout> | undefined = undefined
 
-  let thumbDrag: ThumbDragState | undefined = undefined
-  let stepRepeat: StepRepeatState | undefined = undefined
+  const barFor = (axis: ScrollBarAxis) => (axis === 'vertical' ? core.vBarEl : core.hBarEl).value
+  const thumbFor = (axis: ScrollBarAxis) =>
+    (axis === 'vertical' ? core.vThumbEl : core.hThumbEl).value
+  const canScroll = (axis: ScrollBarAxis) =>
+    axis === 'vertical'
+      ? core.computedVBarVisible.value && core.canScrollVertical()
+      : core.computedHBarVisible.value && core.canScrollHorizontal()
+  const orientation = (axis: ScrollBarAxis) => (axis === 'horizontal' && core.isRtl() ? -1 : 1)
+  const canPress = (axis: ScrollBarAxis, event: PointerEvent) =>
+    !drag &&
+    event.button === PRIMARY_BUTTON &&
+    event.isPrimary !== false &&
+    canScroll(axis) &&
+    (event.pointerType !== 'touch' ||
+      (axis === 'vertical'
+        ? core.props.verticalScrollBarVisibility
+        : core.props.horizontalScrollBarVisibility) === 'visible')
 
-  const onVBarPointerDown = (event: PointerEvent): void => {
-    if (event.pointerType === 'mouse' && event.button !== PRIMARY_BUTTON) {
+  const moveBy = (axis: ScrollBarAxis, direction: StepDirection, page: boolean): void => {
+    if (!canScroll(axis)) {
       return
     }
-    if (scrollableHeight.value <= 0) {
+    const vertical = axis === 'vertical'
+    const viewport = (vertical ? core.viewportHeight : core.viewportWidth).value
+    const delta =
+      direction *
+      orientation(axis) *
+      (page ? viewport : Math.max(1, viewport / VIEWPORT_TO_SMALL_CHANGE))
+    // 原生开启动画时叠加速度。Web 复用连续输入的追随动画，在目标上累加，
+    // 不让长按中的每一拍取消前一拍。以该轴上一个目标为起点做方向吸附，
+    // 避免短步进总吸回原位。另一轴不参与本次吸附。
+    const target = animation.getScrollTarget(vertical ? 0 : delta, vertical ? delta : 0)
+    const nextX = vertical ? target.x : core.snapX(core.clampX(target.x + delta), target.x)
+    const nextY = vertical ? core.snapY(core.clampY(target.y + delta), target.y) : target.y
+    const pending = animation.getScrollTarget()
+    if (pending.x === nextX && pending.y === nextY) {
       return
     }
-    const bar = vBarEl.value
-    const thumb = vThumbEl.value
-    if (!bar || !thumb) {
-      return
-    }
-    const rect = bar.getBoundingClientRect()
-    const thumbRect = thumb.getBoundingClientRect()
-    const clickY = event.clientY - rect.top
-    const thumbStart = thumbRect.top - rect.top
-    // 按几何命中判定滑块，而不是 event.target：滑块本体含伪元素、两端按钮与它相邻，
-    // 依赖绘制层级的命中测试容易把「按住滑块」误判成轨道翻页。滑块命中区取整个
-    // 滚动条宽度（只比较纵向位置），与 WinUI 的拇指热区一致。
-    if (clickY >= thumbStart && clickY <= thumbStart + thumbRect.height) {
-      startThumbDrag(event, 'vertical')
-      return
-    }
-    event.preventDefault()
-    const thumbMid = thumbStart + thumbRect.height / 2
-    const page = Math.max(PAGE_SCROLL_MARGIN, viewportHeight.value - PAGE_SCROLL_MARGIN)
-    // 默认 animationMode 'auto'：轨道翻页带动画（decelerate 缓动）
-    api.scrollBy(0, clickY < thumbMid ? -page : page)
-  }
-
-  const onHBarPointerDown = (event: PointerEvent): void => {
-    if (event.pointerType === 'mouse' && event.button !== PRIMARY_BUTTON) {
-      return
-    }
-    if (scrollableWidth.value <= 0) {
-      return
-    }
-    const bar = hBarEl.value
-    const thumb = hThumbEl.value
-    if (!bar || !thumb) {
-      return
-    }
-    const rect = bar.getBoundingClientRect()
-    const thumbRect = thumb.getBoundingClientRect()
-    const clickX = event.clientX - rect.left
-    const thumbStart = thumbRect.left - rect.left
-    if (clickX >= thumbStart && clickX <= thumbStart + thumbRect.width) {
-      startThumbDrag(event, 'horizontal')
-      return
-    }
-    event.preventDefault()
-    const thumbMid = thumbStart + thumbRect.width / 2
-    const page = Math.max(PAGE_SCROLL_MARGIN, viewportWidth.value - PAGE_SCROLL_MARGIN)
-    // 默认 animationMode 'auto'：轨道翻页带动画（decelerate 缓动）
-    api.scrollBy(clickX < thumbMid ? -page : page, 0)
-  }
-
-  const startThumbDrag = (event: PointerEvent, axis: ScrollBarAxis): void => {
-    const bar = axis === 'vertical' ? vBarEl.value : hBarEl.value
-    const thumb = axis === 'vertical' ? vThumbEl.value : hThumbEl.value
-    if (!bar || !thumb) {
-      return
-    }
-    event.preventDefault()
-    bar.setPointerCapture(event.pointerId)
-    animation.cancelActiveAnimation()
-    inertia.cancelInertia()
-    const rect = bar.getBoundingClientRect()
-    const thumbRect = thumb.getBoundingClientRect()
-    const pointer = axis === 'vertical' ? event.clientY - rect.top : event.clientX - rect.left
-    const thumbStart = axis === 'vertical' ? thumbRect.top - rect.top : thumbRect.left - rect.left
-    thumbDrag = { axis, pointerId: event.pointerId, grabOffset: pointer - thumbStart }
-    bars.thumbDragging.value = true
-    setState('interaction')
-    bars.showBars(true)
-  }
-
-  const onThumbPointerMove = (event: PointerEvent): void => {
-    if (!thumbDrag || event.pointerId !== thumbDrag.pointerId) {
-      return
-    }
-    const { axis } = thumbDrag
-    const bar = axis === 'vertical' ? vBarEl.value : hBarEl.value
-    const thumb = axis === 'vertical' ? vThumbEl.value : hThumbEl.value
-    if (!bar || !thumb) {
-      return
-    }
-    const rect = bar.getBoundingClientRect()
-    const inset = thumbTravelInset(thumb, axis)
-    const trackLength = (axis === 'vertical' ? rect.height : rect.width) - inset * 2
-    const thumbLengthValue = axis === 'vertical' ? thumb.offsetHeight : thumb.offsetWidth
-    const maxTravel = Math.max(MIN_THUMB_TRAVEL, trackLength - thumbLengthValue)
-    const pointer = axis === 'vertical' ? event.clientY - rect.top : event.clientX - rect.left
-    // 抓取点相对滑块起点，而滑块起点本身含两端按钮 band 的内缩，
-    // 因此换算行程比例前要先减掉内缩，否则按住滑块时会发生跳变。
-    const ratio = Math.min(Math.max(0, (pointer - thumbDrag.grabOffset - inset) / maxTravel), 1)
-    const scrollable = axis === 'vertical' ? scrollableHeight.value : scrollableWidth.value
-    const target = ratio * scrollable
-    if (axis === 'vertical') {
-      offsetY.value = clampY(target)
+    if (
+      core.hasSnapPoints() ||
+      (nextX === core.offsetX.value && nextY === core.offsetY.value) ||
+      animation.resolveAnimationMode('auto') === 'disabled'
+    ) {
+      api.scrollTo(nextX, nextY, { snapPointsMode: 'ignore' })
     } else {
-      offsetX.value = clampX(target)
-    }
-    commitView()
-  }
-
-  const onBarPointerUp = (event: PointerEvent): void => {
-    // 步进按钮长按与拇指拖拽共用滚动条命中区的指针捕获，先收束长按
-    if (stepRepeat && stepRepeat.pointerId === event.pointerId) {
-      stopStepRepeat()
-    }
-    if (!thumbDrag || event.pointerId !== thumbDrag.pointerId) {
-      return
-    }
-    const bar = thumbDrag.axis === 'vertical' ? vBarEl.value : hBarEl.value
-    if (bar) {
-      bar.releasePointerCapture?.(event.pointerId)
-    }
-    thumbDrag = undefined
-    bars.thumbDragging.value = false
-    setState('idle')
-  }
-
-  /* ---- 轨道两端步进按钮 ---- */
-
-  /** 单次步进：仅沿按钮所在轴移动 SCROLLBAR_STEP，带边界钳制与 reduced-motion 直通 */
-  const stepScroll = (axis: ScrollBarAxis, direction: StepDirection): void => {
-    const delta = direction * SCROLLBAR_STEP
-    const scrollable = axis === 'vertical' ? scrollableHeight.value : scrollableWidth.value
-    if (scrollable <= 0) {
-      return
-    }
-    if (animation.resolveAnimationMode('auto') === 'disabled') {
-      const before = axis === 'vertical' ? offsetY.value : offsetX.value
-      const next = axis === 'vertical' ? clampY(before + delta) : clampX(before + delta)
-      if (next === before) {
-        return
-      }
-      if (axis === 'vertical') {
-        offsetY.value = next
-      } else {
-        offsetX.value = next
-      }
-      commitView()
-    } else {
-      // 连续步进以「当前动画目标」为基准并 retarget，长按时平滑续接、不产生跳变
-      const target = animation.getScrollTarget()
-      const nextX = axis === 'horizontal' ? clampX(target.x + delta) : target.x
-      const nextY = axis === 'vertical' ? clampY(target.y + delta) : target.y
-      if (nextX === target.x && nextY === target.y) {
-        return
-      }
-      animation.animateScrollTo(nextX, nextY, nextId(), true)
+      animation.animateScrollTo(nextX, nextY, core.nextId(), true)
     }
     bars.showBars(true)
   }
 
-  const stopStepRepeat = (): void => {
-    const state = stepRepeat
-    if (!state) {
+  const stepOnce = (axis: ScrollBarAxis, direction: StepDirection): void => {
+    moveBy(axis, direction, false)
+  }
+
+  const stopRepeat = (): void => {
+    repeat = undefined
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  // 捕获后事件 target 不随指针移动，逐次重测原命中区。翻页过程中滑块可能
+  // 移到按住的位置，即使没有 pointermove，也要在下一拍停止。
+  const stillPressed = (state: Repeat): boolean => {
+    const { axis, direction, clientX, clientY, button } = state
+    const bar = barFor(axis)
+    const thumb = thumbFor(axis)
+    if (!bar || !thumb || !canScroll(axis)) {
+      return false
+    }
+    const rect = (button ?? bar).getBoundingClientRect()
+    if (
+      clientX < rect.left ||
+      clientX >= rect.right ||
+      clientY < rect.top ||
+      clientY >= rect.bottom
+    ) {
+      return false
+    }
+    if (button) {
+      return true
+    }
+    const current = thumb.getBoundingClientRect()
+    const vertical = axis === 'vertical'
+    const point = vertical ? clientY : clientX
+    const start = vertical ? current.top : current.left
+    const end = vertical ? current.bottom : current.right
+    const inset = thumbTravelInset(thumb, axis) * barScale(axis, bar, rect)
+    return direction < 0
+      ? point < start && point >= (vertical ? rect.top : rect.left) + inset
+      : point >= end && point < (vertical ? rect.bottom : rect.right) - inset
+  }
+
+  const tick = (): void => {
+    const state = repeat
+    if (!state || !stillPressed(state)) {
+      stopRepeat()
       return
     }
-    stepRepeat = undefined
-    if (state.delayTimer !== undefined) {
-      globalThis.clearTimeout(state.delayTimer)
+    moveBy(state.axis, state.direction, !state.button)
+    if (repeat === state) {
+      timer = globalThis.setTimeout(tick, REPEAT_INTERVAL)
     }
-    if (state.repeatTimer !== undefined) {
-      globalThis.clearInterval(state.repeatTimer)
-    }
+  }
+
+  const startRepeat = (
+    axis: ScrollBarAxis,
+    direction: StepDirection,
+    event: PointerEvent,
+    button?: HTMLElement,
+  ): void => {
+    stopRepeat()
+    const { pointerId, clientX, clientY } = event
+    const capture = button ?? barFor(axis)
+    capture?.setPointerCapture?.(pointerId)
+    repeat = { axis, direction, pointerId, button, clientX, clientY }
+    timer = globalThis.setTimeout(tick, REPEAT_DELAY)
+    moveBy(axis, direction, !button)
   }
 
   const onStepPointerDown = (
@@ -259,44 +185,140 @@ const useScrollbarInput = (
     direction: StepDirection,
     event: PointerEvent,
   ): void => {
-    if (event.pointerType === 'mouse' && event.button !== PRIMARY_BUTTON) {
+    event.stopPropagation()
+    if (!canPress(axis, event)) {
       return
     }
-    // 阻断冒泡到轨道：否则会同时触发轨道翻页 / 拇指拖拽
     event.preventDefault()
-    event.stopPropagation()
-    stopStepRepeat()
-    inertia.cancelInertia()
-    // 在滚动条命中区上捕获指针：移出按钮后仍能收到抬起事件，及时结束长按
-    const bar = axis === 'vertical' ? vBarEl.value : hBarEl.value
-    bar?.setPointerCapture?.(event.pointerId)
-    // 不做 cancelActiveAnimation：连续单击 / 长按都通过 retarget 在当前目标上累加
-    stepScroll(axis, direction)
-    const state: StepRepeatState = {
-      pointerId: event.pointerId,
-      delayTimer: undefined,
-      repeatTimer: undefined,
-    }
-    stepRepeat = state
-    state.delayTimer = globalThis.setTimeout(() => {
-      if (stepRepeat !== state) {
-        return
-      }
-      state.repeatTimer = globalThis.setInterval(
-        () => stepScroll(axis, direction),
-        SCROLLBAR_REPEAT_INTERVAL,
-      )
-    }, SCROLLBAR_REPEAT_DELAY)
+    startRepeat(axis, direction, event, event.currentTarget as HTMLElement)
   }
 
-  onScopeDispose(stopStepRepeat)
+  const onBarPointerDown = (axis: ScrollBarAxis, event: PointerEvent): void => {
+    const bar = barFor(axis)
+    const thumb = thumbFor(axis)
+    if (!bar || !thumb || !canPress(axis, event) || thumb.style.visibility === 'hidden') {
+      return
+    }
+    event.preventDefault()
+    const vertical = axis === 'vertical'
+    const origin = vertical ? event.clientY : event.clientX
+    const rect = thumb.getBoundingClientRect()
+    const start = vertical ? rect.top : rect.left
+    const end = vertical ? rect.bottom : rect.right
+    // 沿滚动轴命中滑块时，整条宽度都可拖，避免细滑块难以抓取。
+    if (origin < start || origin >= end) {
+      startRepeat(axis, origin < start ? -1 : 1, event)
+      return
+    }
+    stopRepeat()
+    bar.setPointerCapture?.(event.pointerId)
+    animation.cancelActiveAnimation()
+    inertia.cancelInertia()
+    const offset = (vertical ? core.offsetY : core.offsetX).value
+    drag = { axis, pointerId: event.pointerId, origin, offset }
+    bars.thumbDragging.value = axis
+    core.setState('interaction')
+    bars.showBars(true)
+  }
 
+  const onBarPointerMove = (event: PointerEvent): void => {
+    if (repeat && repeat.pointerId === event.pointerId) {
+      repeat.clientX = event.clientX
+      repeat.clientY = event.clientY
+      if (!stillPressed(repeat)) {
+        stopRepeat()
+      }
+      return
+    }
+    if (!drag || drag.pointerId !== event.pointerId || !canScroll(drag.axis)) {
+      return
+    }
+    const { axis, origin, offset } = drag
+    const bar = barFor(axis)
+    const thumb = thumbFor(axis)
+    if (!bar || !thumb) {
+      return
+    }
+    const vertical = axis === 'vertical'
+    const rect = bar.getBoundingClientRect()
+    const scale = barScale(axis, bar, rect)
+    const thumbLength = vertical ? thumb.offsetHeight : thumb.offsetWidth
+    const travel =
+      (vertical ? rect.height : rect.width) -
+      (thumbLength + 2 * thumbTravelInset(thumb, axis)) * scale
+    if (travel <= 0) {
+      return
+    }
+    const delta = (vertical ? event.clientY : event.clientX) - origin
+    const range = (vertical ? core.scrollableHeight : core.scrollableWidth).value
+    const value = offset + ((orientation(axis) * delta) / travel) * range
+    const next = vertical ? core.clampY(value) : core.clampX(value)
+    const current = vertical ? core.offsetY : core.offsetX
+    if (next !== current.value) {
+      current.value = next
+      core.commitView()
+    }
+  }
+
+  const finishDrag = (): void => {
+    if (!drag) {
+      return
+    }
+    const { axis, pointerId } = drag
+    drag = undefined
+    const bar = barFor(axis)
+    if (bar?.hasPointerCapture?.(pointerId)) {
+      bar.releasePointerCapture(pointerId)
+    }
+    bars.thumbDragging.value = false
+    core.setState('idle')
+  }
+
+  const onBarPointerUp = (event: PointerEvent): void => {
+    if (repeat && repeat.pointerId === event.pointerId) {
+      stopRepeat()
+    }
+    if (drag && drag.pointerId === event.pointerId) {
+      const { axis } = drag
+      finishDrag()
+      if (event.type === 'pointerup' && core.hasSnapPoints()) {
+        // 连续拖动在抬起时才就近吸附，不跳过当前最近点。
+        const x = core.offsetX.value
+        const y = core.offsetY.value
+        api.scrollTo(
+          axis === 'vertical' ? x : core.snapX(x),
+          axis === 'vertical' ? core.snapY(y) : y,
+          {
+            snapPointsMode: 'ignore',
+          },
+        )
+      }
+    }
+  }
+
+  // 隐藏、禁用或换成自定义控制器时，原节点可能不再收到 pointerup。
+  watch(
+    [
+      () => canScroll('horizontal') && core.hBarEl.value,
+      () => canScroll('vertical') && core.vBarEl.value,
+    ],
+    () => {
+      if (repeat && (!canScroll(repeat.axis) || !barFor(repeat.axis))) {
+        stopRepeat()
+      }
+      if (drag && (!canScroll(drag.axis) || !barFor(drag.axis))) {
+        finishDrag()
+      }
+    },
+  )
+  onScopeDispose(stopRepeat)
   return {
-    onVBarPointerDown,
-    onHBarPointerDown,
-    onThumbPointerMove,
+    onVBarPointerDown: (event: PointerEvent) => onBarPointerDown('vertical', event),
+    onHBarPointerDown: (event: PointerEvent) => onBarPointerDown('horizontal', event),
+    onBarPointerMove,
     onBarPointerUp,
     onStepPointerDown,
+    stepOnce,
   }
 }
 

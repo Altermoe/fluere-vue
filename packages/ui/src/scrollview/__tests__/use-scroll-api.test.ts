@@ -24,6 +24,7 @@ describe('useScrollApi', () => {
     expect(core.events.scrollAnimationStarting).toHaveBeenCalledWith({
       startPosition: { x: 0, y: 0 },
       endPosition: { x: 0, y: 600 },
+      duration: 1000,
       correlationId: id,
     })
     expect(core.interactionState.value).toBe('animation')
@@ -39,6 +40,7 @@ describe('useScrollApi', () => {
     const { core, api, dispose } = makeEngine()
     setVertical(core)
     const id = api.scrollTo(0, 99999, { animationMode: 'disabled' })
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(1)
     expect(core.offsetY.value).toBe(800)
     expect(core.interactionState.value).toBe('idle')
     expect(core.events.scrollCompleted).toHaveBeenCalledWith({ correlationId: id })
@@ -49,6 +51,7 @@ describe('useScrollApi', () => {
   it('scrollTo 目标等于当前位置时为 no-op，立即补发 completed', () => {
     const { core, api, dispose } = makeEngine()
     const id = api.scrollTo(0, 0)
+    expect(core.events.viewChanged).not.toHaveBeenCalled()
     expect(core.interactionState.value).toBe('idle')
     expect(core.events.scrollCompleted).toHaveBeenCalledTimes(1)
     expect(core.events.scrollCompleted.mock.calls[0]![0]).toEqual({ correlationId: id })
@@ -104,6 +107,7 @@ describe('useScrollApi', () => {
       centerPoint: { x: 100, y: 50 },
       startZoomFactor: 1,
       endZoomFactor: 1.5,
+      duration: 50,
       correlationId: id,
     })
     clock.run(2000)
@@ -181,6 +185,110 @@ describe('useScrollApi', () => {
     expect(core.interactionState.value).toBe('idle')
     api.addZoomVelocity(0.2)
     expect(core.interactionState.value).toBe('inertia')
+    dispose()
+  })
+
+  it('禁用输入保留程序化命令。默认按缩放后的吸附位置停靠，可逐次忽略', () => {
+    const { core, api, dispose } = makeEngine({
+      props: {
+        verticalScrollMode: 'disabled',
+        verticalSnapPoints: [0, 100, 200],
+        zoomSnapPoints: [1, 2],
+      },
+    })
+    setVertical(core)
+    const instant = { animationMode: 'disabled' } as const
+    const ignore = { ...instant, snapPointsMode: 'ignore' } as const
+    api.zoomTo(1.7, { x: 0, y: 0 }, instant)
+    expect(core.zoomFactor.value).toBe(2)
+    api.scrollTo(0, 165, instant)
+    expect(core.offsetY.value).toBe(200)
+    api.scrollBy(0, -35, ignore)
+    expect(core.offsetY.value).toBe(165)
+    api.zoomBy(-0.3, { x: 0, y: 0 }, ignore)
+    expect(core.zoomFactor.value).toBe(1.7)
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(4)
+    dispose()
+  })
+
+  it('起始事件可改写目标、中心、时长和缓动，保留原 ID 并检查边界', () => {
+    const clock = installRafClock()
+    const { core, api, dispose } = makeEngine()
+    setVertical(core)
+    core.events.scrollAnimationStarting.mockImplementationOnce((args) => {
+      args.endPosition.y = 1600
+      args.duration = 120
+      args.easing = (progress: number) => progress ** 2
+    })
+    const id = api.scrollTo(0, 100)
+    clock.step(60)
+    expect(core.offsetY.value).toBe(200)
+    clock.step(60)
+    expect(core.offsetY.value).toBe(800)
+    expect(core.events.scrollCompleted).toHaveBeenCalledWith({ correlationId: id })
+    core.events.zoomAnimationStarting.mockImplementationOnce((args) => {
+      args.endZoomFactor = 2
+      args.centerPoint.y = 45
+      args.duration = 0
+    })
+    const zoomId = api.zoomTo(1.5)
+    expect(core.zoomFactor.value).toBe(2)
+    expect(core.offsetY.value).toBe(1645)
+    expect(core.events.zoomCompleted).toHaveBeenCalledWith({ correlationId: zoomId })
+    expect(core.interactionState.value).toBe('idle')
+    clock.dispose()
+    dispose()
+  })
+
+  it('末帧的 view-changed 触发新命令时，旧动画不会提前结束新动画或重复完成', () => {
+    const clock = installRafClock()
+    const { core, api, dispose } = makeEngine()
+    setVertical(core)
+    core.events.viewChanged.mockImplementationOnce(() => {
+      api.scrollTo(0, 200)
+    })
+    const id = api.scrollTo(0, 10)
+    clock.step(50)
+    expect(core.events.scrollCompleted).toHaveBeenCalledWith({ correlationId: id })
+    expect(core.interactionState.value).toBe('animation')
+    clock.step(1000)
+    expect(core.offsetY.value).toBe(200)
+    expect(core.events.scrollCompleted).toHaveBeenCalledTimes(2)
+    clock.dispose()
+    dispose()
+  })
+
+  it.each(['scroll', 'zoom'])('即时 %s 的 view-changed 开启新动画后保留动画状态', (kind) => {
+    const clock = installRafClock()
+    const { core, api, dispose } = makeEngine()
+    setVertical(core)
+    core.events.viewChanged.mockImplementationOnce(() => {
+      api.scrollTo(0, 650)
+    })
+    if (kind === 'scroll') {
+      api.scrollTo(0, 100, { animationMode: 'disabled' })
+    } else {
+      api.zoomTo(2, undefined, { animationMode: 'disabled' })
+    }
+    expect(core.interactionState.value).toBe('animation')
+    clock.step(1000)
+    expect(core.offsetY.value).toBe(650)
+    expect(core.interactionState.value).toBe('idle')
+    clock.dispose()
+    dispose()
+  })
+  it('起始事件中的新命令优先，原请求仅完成一次', () => {
+    const clock = installRafClock()
+    const { core, api, dispose } = makeEngine()
+    setVertical(core)
+    core.events.scrollAnimationStarting.mockImplementationOnce(() => {
+      api.scrollTo(0, 650)
+    })
+    api.scrollTo(0, 100)
+    clock.step(1000)
+    expect(core.offsetY.value).toBe(650)
+    expect(core.events.scrollCompleted).toHaveBeenCalledTimes(2)
+    clock.dispose()
     dispose()
   })
 })

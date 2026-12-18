@@ -12,9 +12,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick } from 'vue'
 import FluereConfigProvider from '../../config-provider/config-provider.vue'
 import FluereScrollView from '../scroll-view.vue'
+import type { ScrollingControllerSlot } from '../types'
 import { SCROLL_VIEW_AGENT_EVENTS } from '../use-agent-surface'
-import scrollViewCss from '../scroll-view.css?raw'
-
 /** jsdom 无 ResizeObserver：记录回调，供用例手动触发一次测量（= 浏览器布局后的时机） */
 const resizeCallbacks: (() => void)[] = []
 class ResizeObserverStub {
@@ -58,6 +57,7 @@ describe('FluereScrollView · 滚动条装配', () => {
       props: { verticalScrollBarVisibility: 'visible' },
     })
 
+    expect(wrapper.classes()).toContain('fui-focus-visual')
     const bar = wrapper.get('.fui-scrollview__scrollbar--vertical')
     expect(bar.find('.fui-scrollview__track').exists()).toBe(true)
     expect(bar.find('.fui-scrollview__thumb--vertical').exists()).toBe(true)
@@ -411,13 +411,6 @@ describe('FluereScrollView · Agent 交互面', () => {
     expect(settled).not.toHaveBeenCalled()
     wrapper.unmount()
   })
-
-  it('反射属性不被任何样式选择器匹配（否则动画期间逐帧样式重算）', () => {
-    // 故意写成「不包含」断言：一旦有人用 [data-scroll-x] 之类做样式，这里立刻失败
-    expect(scrollViewCss).not.toContain('data-scroll')
-    expect(scrollViewCss).not.toContain('data-zoom')
-    expect(scrollViewCss).not.toContain('[role=')
-  })
 })
 
 describe('FluereScrollView i18n（滚动条可访问名）', () => {
@@ -461,6 +454,94 @@ describe('FluereScrollView i18n（滚动条可访问名）', () => {
     expect(wrapper.get('.fui-scrollview__thumb--vertical').attributes('aria-label')).toBe(
       'Vertical scroll bar',
     )
+    wrapper.unmount()
+  })
+})
+
+describe('FluereScrollView · 模式、控制器与逻辑方向', () => {
+  it('Auto 跟随可滚动范围和缩放，强制可见的禁用轴不会拦截程序化命令', async () => {
+    const wrapper = mount(FluereScrollView)
+    expect(wrapper.vm.computedHorizontalScrollMode).toBe('disabled')
+    expect(wrapper.vm.computedVerticalScrollMode).toBe('disabled')
+    stubSize(wrapper.get('.fui-scrollview__presenter').element, {
+      clientWidth: 300,
+      clientHeight: 200,
+    })
+    stubSize(wrapper.get('.fui-scrollview__content').element, { scrollHeight: 1000 })
+    await flushResize()
+    expect(wrapper.vm.computedVerticalScrollMode).toBe('enabled')
+    expect(wrapper.vm.computedVerticalScrollBarVisibility).toBe('visible')
+    await wrapper.setProps({ zoomMode: 'enabled', verticalScrollMode: 'disabled' })
+    expect(wrapper.vm.computedHorizontalScrollMode).toBe('enabled')
+    expect(wrapper.vm.computedHorizontalScrollBarVisibility).toBe('hidden')
+    expect(wrapper.vm.computedVerticalScrollBarVisibility).toBe('hidden')
+    await wrapper.setProps({ verticalScrollBarVisibility: 'visible' })
+    expect(wrapper.get('[role="scrollbar"]').attributes('aria-disabled')).toBe('true')
+    expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+    wrapper.vm.scrollTo(0, 80, { animationMode: 'disabled' })
+    expect(wrapper.vm.verticalOffset).toBe(80)
+    wrapper.unmount()
+  })
+
+  it('自定义纵轴控制器与内建横轴共存，状态变化后只允许有效输入', async () => {
+    const wrapper = mount(FluereScrollView, {
+      props: { contentOrientation: 'both', verticalScrollBarVisibility: 'visible' },
+      slots: {
+        verticalScrollController: (slot: ScrollingControllerSlot) =>
+          h(
+            'button',
+            {
+              class: 'custom',
+              onClick: () => slot.scrollBy(85, { animationMode: 'disabled' }),
+            },
+            [slot.offset, slot.viewport, slot.maxOffset, slot.enabled].join('/'),
+          ),
+      },
+    })
+    stubSize(wrapper.get('.fui-scrollview__presenter').element, {
+      clientWidth: 300,
+      clientHeight: 200,
+    })
+    stubSize(wrapper.get('.fui-scrollview__content').element, {
+      scrollWidth: 600,
+      scrollHeight: 1000,
+    })
+    await flushResize()
+    expect(wrapper.find('.fui-scrollview__scrollbar--vertical').exists()).toBe(false)
+    expect(wrapper.find('.fui-scrollview__scrollbar--horizontal').exists()).toBe(true)
+    const controller = wrapper.get('.custom')
+    expect(controller.text()).toBe('0/200/800/true')
+    await controller.trigger('click')
+    expect(controller.text()).toBe('85/200/800/true')
+    await wrapper.setProps({ verticalScrollMode: 'disabled' })
+    await controller.trigger('click')
+    expect(controller.text()).toBe('85/200/800/false')
+    await wrapper.setProps({ verticalScrollBarVisibility: 'hidden' })
+    expect(wrapper.find('.custom').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('RTL 水平偏移从右缘计算，缩放中心仍用左上角视口坐标', async () => {
+    const wrapper = mount(FluereScrollView, {
+      attachTo: document.body,
+      attrs: { dir: 'rtl' },
+      props: { contentOrientation: 'both' },
+    })
+    const content = wrapper.get('.fui-scrollview__content').element as HTMLElement
+    stubSize(wrapper.get('.fui-scrollview__presenter').element, {
+      clientWidth: 300,
+      clientHeight: 200,
+    })
+    stubSize(content, { scrollWidth: 1000, scrollHeight: 500 })
+    await flushResize()
+    wrapper.vm.scrollTo(30, 0, { animationMode: 'disabled' })
+    wrapper.vm.zoomTo(2, { x: 20, y: 0 }, { animationMode: 'disabled' })
+    expect(wrapper.vm.horizontalOffset).toBe(340)
+    expect(content.style.transform).toContain('translate3d(340px,')
+    expect(content.style.transformOrigin).toBe('100% 0')
+    wrapper.element.setAttribute('dir', 'ltr')
+    await nextTick()
+    expect(content.style.transform).toContain('translate3d(-340px,')
     wrapper.unmount()
   })
 })

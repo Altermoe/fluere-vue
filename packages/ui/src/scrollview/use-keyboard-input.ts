@@ -1,98 +1,242 @@
 /**
- * 键盘输入：方向键 / PageUp/Down / Home/End / Space 滚动。
- *
- * 命中可编辑目标（input/textarea/select/contenteditable）时不拦截按键。
+ * WinUI Gallery v3.1.0 → winui3/release/2.7.1-experimental（b237d09）
+ * ScrollView.cpp#OnKeyDown / DoScrollForKey / HandleKeyDownForXYNavigation。
+ * 方向键 15%，翻页 100%，XY 导航找不到焦点时 50%。Web 另支持空格翻页。
  */
-/* oxlint-disable max-statements, no-ternary, no-magic-numbers --
- * 键盘步长算法的结构性 0 字面量（步长下限回退）与方向键映射的分支判定，
- * 属交互流程的领域常量，已由 constants.ts 命名常量覆盖主体。
- */
-import { KEYBOARD_STEP_MIN, KEYBOARD_STEP_RATIO, PAGE_SCROLL_MARGIN } from './constants'
+import { KEYBOARD_STEP_RATIO } from './constants'
 import type { ScrollViewCore } from './core'
-import type { ScrollingInputKinds } from './types'
+import type { AnimationEngine } from './use-animation'
+import { focusPageTarget } from './use-bring-into-view'
+import { useGamepadInput } from './use-gamepad-input'
+import type { DirectionKey } from './use-gamepad-input'
 import type { ScrollApi } from './use-scroll-api'
 
-/** 键盘输入层暴露给模板的对象 */
 interface KeyboardInput {
   onKeyDown: (event: KeyboardEvent) => void
 }
 
-const NAV_KEYS = [
-  'ArrowUp',
-  'ArrowDown',
-  'ArrowLeft',
-  'ArrowRight',
-  'PageUp',
-  'PageDown',
-  'Home',
-  'End',
-  'Space',
-]
+type Move = { to: number } | { by: number; pageKey?: DirectionKey }
+const IGNORE_SNAP = { snapPointsMode: 'ignore' } as const
+const OFFSET_EPSILON = 0.001
+const XY_STEP_RATIO = 0.5
+const FOCUSABLE = 'a[href],button,input,textarea,select,summary,[tabindex],[contenteditable]'
+const EDITABLE = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])'
+const SPACE_CONTROLS =
+  'button,summary,[role="button"],[role="checkbox"],[role="radio"],[role="switch"]'
+// Vue 的自定义键盘事件可能不可取消，单靠 defaultPrevented 不能阻止祖先重复执行。
+const handledKeys = new WeakSet<KeyboardEvent>()
 
-/** 命中可编辑目标时，键盘事件应交还给输入控件 */
-const isEditableTarget = (target: HTMLElement | null): boolean => {
-  if (!target || !target.closest) {
-    return false
+const isDirection = (key: string): key is DirectionKey =>
+  key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight'
+
+/**
+ * Web 没有 WinUI 的 FocusManager.FindNextElement。用屏幕矩形近似空间导航，
+ * 普通方向键只看当前屏与相邻一屏，优先同一行 / 列的候选。手柄翻页则从下一屏
+ * 的远端反向找完整可见项，避免把焦点移到随后会被滚出视口的元素上。
+ */
+const findCandidate = (
+  core: ScrollViewCore,
+  key: DirectionKey,
+  pageShift?: number,
+): HTMLElement | undefined => {
+  const content = core.contentEl.value
+  const view = core.viewportEl.value?.getBoundingClientRect()
+  if (!content || !view) {
+    return undefined
   }
-  return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'))
+  const horizontal = key === 'ArrowLeft' || key === 'ArrowRight'
+  const forward = key === 'ArrowRight' || key === 'ArrowDown'
+  const active = content.ownerDocument.activeElement
+  const from = active && content.contains(active) ? active.getBoundingClientRect() : undefined
+  const start = horizontal ? 'left' : 'top'
+  const end = horizontal ? 'right' : 'bottom'
+  const crossStart = horizontal ? 'top' : 'left'
+  const crossEnd = horizontal ? 'bottom' : 'right'
+  const size = view[end] - view[start]
+  // pageShift 是布局偏移，DOMRect 则包含祖先缩放。
+  const layout = horizontal ? core.viewportWidth.value : core.viewportHeight.value
+  const shift = pageShift === undefined ? undefined : pageShift * (layout > 0 ? size / layout : 1)
+  const low = view[start] + (shift ?? (forward ? 0 : -size))
+  const high = view[end] + (shift ?? (forward ? size : 0))
+  const origin = from ? (from[start] + from[end]) / 2 : forward ? view[start] : view[end]
+  let best: HTMLElement | undefined = undefined
+  let distance = Infinity
+
+  for (const element of content.querySelectorAll<HTMLElement>(FOCUSABLE)) {
+    if (
+      element === active ||
+      element.tabIndex < 0 ||
+      element.closest(':disabled,[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"]')
+    ) {
+      continue
+    }
+    const rect = element.getBoundingClientRect()
+    if (
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      rect[crossEnd] <= view[crossStart] ||
+      rect[crossStart] >= view[crossEnd]
+    ) {
+      continue
+    }
+    let score = 0
+    if (pageShift !== undefined) {
+      if (
+        rect[start] < low ||
+        rect[end] > high ||
+        rect[crossStart] < view[crossStart] ||
+        rect[crossEnd] > view[crossEnd]
+      ) {
+        continue
+      }
+      score = forward ? high - rect[end] : rect[start] - low
+    } else {
+      const delta = ((rect[start] + rect[end]) / 2 - origin) * (forward ? 1 : -1)
+      if (delta <= 0 || rect[start] >= high || rect[end] <= low) {
+        continue
+      }
+      const gap = from
+        ? Math.max(0, from[crossStart] - rect[crossEnd], rect[crossStart] - from[crossEnd])
+        : 0
+      score = Math.hypot(delta, gap) + gap
+    }
+    if (score < distance && globalThis.getComputedStyle(element).visibility === 'visible') {
+      best = element
+      distance = score
+    }
+  }
+  return best
 }
 
-const useKeyboardInput = (core: ScrollViewCore, api: ScrollApi): KeyboardInput => {
-  const { viewportWidth, viewportHeight, scrollableWidth, scrollableHeight } = core
+const useKeyboardInput = (
+  core: ScrollViewCore,
+  api: ScrollApi,
+  animation?: AnimationEngine,
+): KeyboardInput => {
+  const { offsetX, offsetY, viewportWidth, viewportHeight, scrollableWidth, scrollableHeight } =
+    core
 
-  const isInputIgnored = (kind: ScrollingInputKinds): boolean => {
-    const list = Array.isArray(core.props.ignoredInputKinds)
-      ? core.props.ignoredInputKinds
-      : [core.props.ignoredInputKinds]
-    return list.includes('all') || list.includes(kind)
+  const ignored = (kind: 'gamepad' | 'keyboard'): boolean => {
+    const kinds = core.props.ignoredInputKinds
+    return Array.isArray(kinds)
+      ? kinds.includes('all') || kinds.includes(kind)
+      : kinds === 'all' || kinds === kind
   }
 
-  const keyboardStep = (): { stepX: number; stepY: number; pageX: number; pageY: number } => {
-    const stepX = Math.max(KEYBOARD_STEP_MIN, viewportWidth.value * KEYBOARD_STEP_RATIO)
-    const stepY = Math.max(KEYBOARD_STEP_MIN, viewportHeight.value * KEYBOARD_STEP_RATIO)
-    const pageX = Math.max(stepX, viewportWidth.value - PAGE_SCROLL_MARGIN)
-    const pageY = Math.max(stepY, viewportHeight.value - PAGE_SCROLL_MARGIN)
-    return { stepX, stepY, pageX, pageY }
-  }
-
-  const scrollForNavigationKey = (event: KeyboardEvent, key: string): void => {
-    const steps = keyboardStep()
-    // 默认 animationMode 'auto'：键盘滚动带动画（decelerate 缓动）
-    if (key === 'ArrowUp') {
-      api.scrollBy(0, -steps.stepY)
-    } else if (key === 'ArrowDown') {
-      api.scrollBy(0, steps.stepY)
-    } else if (key === 'ArrowLeft') {
-      api.scrollBy(-steps.stepX, 0)
-    } else if (key === 'ArrowRight') {
-      api.scrollBy(steps.stepX, 0)
-    } else if (key === 'PageUp') {
-      api.scrollBy(0, -steps.pageY)
-    } else if (key === 'PageDown') {
-      api.scrollBy(0, steps.pageY)
-    } else if (key === 'Home') {
-      api.scrollTo(0, 0)
-    } else if (key === 'End') {
-      api.scrollTo(scrollableWidth.value, scrollableHeight.value)
-    } else if (key === 'Space') {
-      api.scrollBy(0, event.shiftKey ? -steps.pageY : steps.pageY)
+  const move = (horizontal: boolean, request: Move): boolean => {
+    if (!(horizontal ? core.canScrollHorizontal() : core.canScrollVertical())) {
+      return false
     }
+    // 动画中连按按目标累加。ScrollPresenter.cpp#UpdateSnapPointsIgnoredValue：
+    // 方向输入忽略当前吸附点。只对当前轴求一次，避免短步长吸回原地或带动另一轴。
+    const pending = animation?.getScrollTarget()
+    const current = horizontal ? offsetX.value : offsetY.value
+    const destination = (horizontal ? pending?.x : pending?.y) ?? current
+    const direction = horizontal && core.isRtl() ? -1 : 1
+    // 反向时从实际位置起步。例如 End 后马上按 ↑ 不能继续向下滚动。
+    const reversing = 'by' in request && request.by * direction * (destination - current) < 0
+    const base = reversing ? current : destination
+    const raw = 'to' in request ? request.to : base + direction * request.by
+    const clamped = (horizontal ? core.clampX : core.clampY)(raw)
+    const next = (horizontal ? core.snapX : core.snapY)(clamped, base)
+    if (Math.abs(next - base) <= OFFSET_EPSILON || (next - base) * (clamped - base) <= 0) {
+      // 首帧到来前反向，停止原动画。正在滚向边界时仍由本层接管，停稳才交给祖先。
+      if (reversing) {
+        api.scrollTo(offsetX.value, offsetY.value, IGNORE_SNAP)
+      }
+      return Math.abs(destination - current) > OFFSET_EPSILON
+    }
+    if ('to' in request) {
+      api.scrollTo(
+        horizontal ? next : offsetX.value,
+        horizontal ? offsetY.value : next,
+        IGNORE_SNAP,
+      )
+      return true
+    }
+    const delta = next - current
+    api.scrollBy(horizontal ? delta : 0, horizontal ? 0 : delta, IGNORE_SNAP)
+    if (request.pageKey) {
+      // 瞬时滚动已改变 DOM，动画则要按实际终点（含吸附与事件改写）预测。
+      const target = animation?.getScrollTarget()
+      const remaining = horizontal
+        ? (target?.x ?? next) - offsetX.value
+        : (target?.y ?? next) - offsetY.value
+      const candidate = findCandidate(core, request.pageKey, remaining * direction)
+      if (candidate) {
+        focusPageTarget(core, candidate)
+      }
+    }
+    return true
   }
+
+  const jump = (end: boolean): boolean => {
+    // Home / End 只改变一轴。纵轴存在但已到边界时放行，不能顺手滚到另一个角。
+    const horizontal = core.computedVerticalScrollMode.value === 'disabled'
+    const toEnd = horizontal && core.isRtl() ? !end : end
+    const limit = horizontal ? scrollableWidth.value : scrollableHeight.value
+    return move(horizontal, { to: toEnd ? limit : 0 })
+  }
+
+  const navigate = (key: DirectionKey, xy: boolean, page: boolean): boolean => {
+    const horizontal = key === 'ArrowLeft' || key === 'ArrowRight'
+    const forward = key === 'ArrowRight' || key === 'ArrowDown'
+    if (xy && !page) {
+      const candidate = findCandidate(core, key)
+      if (candidate) {
+        candidate.focus({ preventScroll: true })
+        if (candidate.ownerDocument.activeElement === candidate) {
+          return true // focusin 负责唯一一次 BringIntoView
+        }
+      }
+    }
+    const size = horizontal ? viewportWidth.value : viewportHeight.value
+    const ratio = page ? 1 : xy ? XY_STEP_RATIO : KEYBOARD_STEP_RATIO
+    const by = size * ratio * (forward ? 1 : -1)
+    return move(horizontal, xy && page ? { by, pageKey: key } : { by })
+  }
+
+  useGamepadInput(
+    core.rootEl,
+    () => ignored('gamepad'),
+    (key, page) => navigate(key, true, page),
+  )
 
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (isInputIgnored('keyboard')) {
+    if (
+      event.defaultPrevented ||
+      handledKeys.has(event) ||
+      event.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      ignored('keyboard')
+    ) {
       return
     }
-    if (!NAV_KEYS.includes(event.key)) {
+    const target = event.target as Element | null
+    if (target?.closest?.(EDITABLE)) {
       return
     }
-    if (isEditableTarget(event.target as HTMLElement | null)) {
-      return
+    const { key } = event
+    let handled = false
+    if (isDirection(key)) {
+      handled = navigate(key, core.props.xyFocusKeyboardNavigation, false)
+    } else if (key === 'Home' || key === 'End') {
+      handled = jump(key === 'End')
+    } else if (key === 'PageUp' || key === 'PageDown') {
+      handled = navigate(key === 'PageDown' ? 'ArrowDown' : 'ArrowUp', false, true)
+    } else if (
+      (key === ' ' || key === 'Space' || key === 'Spacebar') &&
+      !target?.closest?.(SPACE_CONTROLS)
+    ) {
+      handled = navigate(event.shiftKey ? 'ArrowUp' : 'ArrowDown', false, true)
     }
-    event.preventDefault()
-    scrollForNavigationKey(event, event.key)
+    if (handled) {
+      handledKeys.add(event)
+      event.preventDefault()
+    }
   }
-
   return { onKeyDown }
 }
 

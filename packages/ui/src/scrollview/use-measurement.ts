@@ -58,7 +58,13 @@ export const useMeasurement = (core: ScrollViewCore, anchor: AnchorController): 
     }
   }
 
-  const measure = (): void => {
+  // 对照 winui3/release/2.7.1-experimental（b237d09）
+  // src/controls/dev/ScrollPresenter/ScrollPresenter.cpp 的 ArrangeOverride。
+  // 布局前判断是否贴底，元素补偿和边缘补偿择一，最后按新尺寸钳制。
+  // 初次布局没有旧锚点，不能把尚未测量的 0 高度当作已经滚到了底部。
+  let measured = false
+  const measure = (contentMutated = false): void => {
+    const previousMax = { x: core.maxOffsetX.value, y: core.maxOffsetY.value }
     const prevViewportWidth = viewportWidth.value
     const prevViewportHeight = viewportHeight.value
     const prevExtentWidth = extentWidth.value
@@ -71,17 +77,21 @@ export const useMeasurement = (core: ScrollViewCore, anchor: AnchorController): 
     const extentChanged =
       prevExtentWidth !== extentWidth.value || prevExtentHeight !== extentHeight.value
 
-    offsetX.value = clampX(offsetX.value)
-    offsetY.value = clampY(offsetY.value)
-
+    if (measured && !extentChanged && !viewportChanged && !contentMutated) {
+      return
+    }
+    // 元素在内容内的位置可能已变化，即使总高度未变也要比较锚点。
+    const moved = measured && anchor.reAnchor(previousMax)
+    if (!moved && (!measured || viewportChanged || extentChanged)) {
+      applyView()
+    }
+    measured = true
     if (extentChanged) {
       events.extentChanged()
-      if (anchor.anchorEnabled()) {
-        anchor.reAnchor()
-      }
     }
-    if (viewportChanged || extentChanged) {
-      applyView()
+    // 视图移动后由偏移监听重新选择，避免重复发出 anchor-requested。
+    if (!moved || core.interactionState.value !== 'idle') {
+      anchor.selectAnchor()
     }
   }
 
@@ -98,15 +108,16 @@ export const useMeasurement = (core: ScrollViewCore, anchor: AnchorController): 
     contentObserver.observe(content)
 
     contentMutationObserver = new MutationObserver(() => {
-      measure()
-      if (anchor.anchorEnabled()) {
-        anchor.selectAnchor()
-      }
+      anchor.invalidateMarkers()
+      measure(true)
     })
-    contentMutationObserver.observe(content, { childList: true, subtree: true })
+    contentMutationObserver.observe(content, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ['data-can-scroll-anchor', 'hidden'],
+    })
 
     measure()
-    anchor.selectAnchor()
   })
 
   onScopeDispose(() => {
@@ -129,13 +140,14 @@ export const useMeasurement = (core: ScrollViewCore, anchor: AnchorController): 
   watch(
     () => [core.props.minZoomFactor, core.props.maxZoomFactor],
     () => {
-      core.zoomFactor.value = Math.min(
-        Math.max(core.zoomFactor.value, core.props.minZoomFactor),
-        core.props.maxZoomFactor,
-      )
+      const zoom = core.clampZoom(core.zoomFactor.value)
+      if (zoom === core.zoomFactor.value) {
+        return
+      }
+      core.zoomFactor.value = zoom
       offsetX.value = clampX(offsetX.value)
       offsetY.value = clampY(offsetY.value)
-      applyView()
+      core.commitView()
     },
   )
 }

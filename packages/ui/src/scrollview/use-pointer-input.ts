@@ -12,6 +12,7 @@
  * 结构性字面量与简短的标识符属 DOM 事件适配需要。
  */
 import type { ScrollViewCore } from './core'
+import { canStartGesture, claimInput } from './scroll-chain'
 import type { PanGesture } from './use-pan-gesture'
 
 /** 指针输入层暴露给模板的对象 */
@@ -21,48 +22,42 @@ interface PointerInput {
   onPointerUp: (event: PointerEvent) => void
 }
 
-/** 滚动条命中区类名（与模板 / use-scroll-bars 一致） */
-const BAR_CLASS = 'fui-scrollview__scrollbar'
-
 const usePointerInput = (core: ScrollViewCore, gesture: PanGesture): PointerInput => {
   const { viewportEl } = core
-
-  const isInputIgnored = (): boolean => {
-    const list = Array.isArray(core.props.ignoredInputKinds)
-      ? core.props.ignoredInputKinds
-      : [core.props.ignoredInputKinds]
-    return list.includes('all') || list.includes('pen')
-  }
+  const captured = new Set<number>()
 
   const onPointerDown = (event: PointerEvent): void => {
-    if (event.pointerType !== 'pen' || isInputIgnored()) {
-      return
-    }
-    const target = event.target as HTMLElement | null
-    if (target && target.closest && target.closest(`.${BAR_CLASS}`)) {
-      return
-    }
     const viewport = viewportEl.value
-    if (!viewport) {
+    if (
+      !viewport ||
+      event.pointerType !== 'pen' ||
+      event.button !== 0 ||
+      !canStartGesture(core, event, 'pen')
+    ) {
       return
     }
-    viewport.setPointerCapture(event.pointerId)
-    gesture.begin({ id: event.pointerId, x: event.clientX, y: event.clientY })
+    if (gesture.begin({ id: event.pointerId, x: event.clientX, y: event.clientY }, 'pen')) {
+      claimInput(event)
+      captured.add(event.pointerId)
+      viewport.setPointerCapture(event.pointerId)
+    }
   }
 
   const onPointerMove = (event: PointerEvent): void => {
-    if (event.pointerType !== 'pen') {
-      return
+    if (captured.has(event.pointerId)) {
+      gesture.move([{ id: event.pointerId, x: event.clientX, y: event.clientY }])
     }
-    gesture.move({ id: event.pointerId, x: event.clientX, y: event.clientY })
   }
 
   const onPointerUp = (event: PointerEvent): void => {
-    if (event.pointerType !== 'pen') {
+    if (!captured.delete(event.pointerId)) {
       return
     }
-    viewportEl.value?.releasePointerCapture?.(event.pointerId)
-    gesture.end(event.pointerId)
+    const lost = event.type === 'lostpointercapture'
+    if (!lost && event.type !== 'pointercancel') {
+      viewportEl.value?.releasePointerCapture?.(event.pointerId)
+    }
+    gesture.end(event.pointerId, lost || event.type === 'pointercancel')
   }
 
   return { onPointerDown, onPointerMove, onPointerUp }

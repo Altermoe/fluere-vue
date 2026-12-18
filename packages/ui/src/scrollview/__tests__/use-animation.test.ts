@@ -11,7 +11,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import { SCROLL_CHASE_DECAY } from '../constants'
-import { decelerateEase } from '../use-animation'
+import { decelerateEase, scrollDuration, zoomDuration } from '../use-animation'
 import { installRafClock, makeEngine } from './helpers'
 
 /** cubic-bezier(0.1, 0.9, 0.2, 1) 的独立参考采样（二分法独立求解，与实现解耦） */
@@ -47,6 +47,16 @@ describe('decelerateEase（Fluent decelerate 曲线）', () => {
 })
 
 describe('useAnimation · 滚动驱动', () => {
+  it('ScrollPresenter 按距离取整并限制动画时长', () => {
+    expect(scrollDuration(0, 4)).toBe(50)
+    expect(scrollDuration(30, 40)).toBe(250)
+    expect(scrollDuration(128.99, 0)).toBe(640)
+    expect(scrollDuration(-500, 1000)).toBe(1000)
+    expect(zoomDuration(0.99)).toBe(50)
+    expect(zoomDuration(-2.25)).toBe(500)
+    expect(zoomDuration(8)).toBe(1000)
+  })
+
   it('离散滚动在特定时间节点的缓动数值正确并最终收敛', () => {
     const clock = installRafClock()
     const { core, animation, dispose } = makeEngine()
@@ -56,14 +66,12 @@ describe('useAnimation · 滚动驱动', () => {
     animation.animateScrollTo(0, 1000, 7)
     expect(core.interactionState.value).toBe('animation')
 
-    // 指数 ease-out 闭式解：offset(t) = from + (to-from) * (1 - e^(-k*t))
-    clock.run(16) // t = 16ms
-    expect(core.offsetY.value).toBeCloseTo(1000 * (1 - Math.exp(-SCROLL_CHASE_DECAY * 0.016)), 6)
-    clock.run(16) // t = 32ms
-    expect(core.offsetY.value).toBeCloseTo(1000 * (1 - Math.exp(-SCROLL_CHASE_DECAY * 0.032)), 6)
-    clock.run(16 * 23) // t ≈ 400ms
-    expect(core.offsetY.value).toBeGreaterThan(950)
-    clock.run(1000) // 收敛到 0.5px 阈值内
+    clock.step(250)
+    expect(core.offsetY.value).toBeCloseTo(849.47, 2)
+    clock.step(250)
+    expect(core.offsetY.value).toBeCloseTo(966.236, 2)
+    clock.step(500)
+    expect(core.events.viewChanged).toHaveBeenCalledTimes(3)
     expect(core.offsetY.value).toBe(1000)
     expect(core.interactionState.value).toBe('idle')
     expect(core.events.scrollCompleted).toHaveBeenCalledTimes(1)
@@ -124,7 +132,7 @@ describe('useAnimation · 滚动驱动', () => {
     // 首次以 retarget=true 启动（无进行中动画 → 不补发 completed 的连续滚动）
     animation.animateScrollTo(0, 500, 99, true)
     clock.run(16)
-    expect(core.offsetY.value).toBeGreaterThan(0)
+    expect(core.offsetY.value).toBeCloseTo(500 * (1 - Math.exp(-SCROLL_CHASE_DECAY * 0.016)), 6)
     expect(animation.getScrollTarget().y).toBe(500)
 
     // 运行中续接目标到 1200
@@ -201,7 +209,7 @@ describe('useAnimation · 缩放动画', () => {
 
     animation.animateZoomTo(2, { x: centerX, y: centerY }, 5)
     // 单帧精确推进到 progress = 0.25 / 0.5 / 0.75 / 1（缩放不按帧长封顶）
-    clock.step(100) // t=100ms, progress 0.25
+    clock.step(62.5) // t=62.5ms, progress 0.25
     expect(core.zoomFactor.value).toBeCloseTo(1 + 0.84947, 5)
     // 中心点所在内容坐标不变：(offset + center)/zoom 恒定
     const pX = (core.offsetX.value + centerX) / core.zoomFactor.value
@@ -209,11 +217,11 @@ describe('useAnimation · 缩放动画', () => {
     expect(pX).toBeCloseTo(centerX, 5)
     expect(pY).toBeCloseTo(centerY, 5)
 
-    clock.step(100) // t=200ms, progress 0.5
+    clock.step(62.5) // t=125ms, progress 0.5
     expect(core.zoomFactor.value).toBeCloseTo(1 + 0.966236, 5)
-    clock.step(100) // t=300ms, progress 0.75
+    clock.step(62.5) // t=187.5ms, progress 0.75
     expect(core.zoomFactor.value).toBeCloseTo(1 + 0.994933, 5)
-    clock.step(100) // t=400ms, progress 1 → 结束
+    clock.step(62.5) // t=250ms, progress 1 → 结束
     expect(core.zoomFactor.value).toBe(2)
     expect(core.interactionState.value).toBe('idle')
     expect(core.events.zoomCompleted).toHaveBeenCalledTimes(1)

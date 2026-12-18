@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { FluereScrollView, SCROLL_VIEW_AGENT_EVENTS } from '@fluere-vue/ui'
+import { FluereButton, FluereScrollView, SCROLL_VIEW_AGENT_EVENTS } from '@fluere-vue/ui'
 import type { ScrollingAgentSettledDetail } from '@fluere-vue/ui'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
-const { t } = useDocsI18n()
+const { t, locale } = useDocsI18n()
 
 /* 演示常量（避免 lint no-magic-numbers） */
 const ROW_COUNT = 30
@@ -23,7 +23,8 @@ const pushLog = (tag: string): void => {
 }
 
 /** 只读反射：Agent 读的是 DOM 属性，不是组件实例 */
-const refresh = (): void => {
+const refresh = async (): Promise<void> => {
+  await nextTick()
   const root = sv.value?.$el as HTMLElement | undefined
   if (!root) {
     return
@@ -35,7 +36,7 @@ const refresh = (): void => {
 /** 模拟 Agent：只派发 DOM 命令事件，不接触组件实例 */
 const send = (name: string, detail: unknown): void => {
   const root = sv.value?.$el as HTMLElement | undefined
-  root?.dispatchEvent(new CustomEvent(name, { detail, bubbles: true }))
+  root?.dispatchEvent(new CustomEvent(name, { detail }))
   pushLog(`→ ${name} ${JSON.stringify(detail)}`)
 }
 
@@ -43,11 +44,11 @@ const send = (name: string, detail: unknown): void => {
 const onSettled = (event: Event): void => {
   const detail = (event as CustomEvent<ScrollingAgentSettledDetail>).detail
   pushLog(`← settled x=${detail.x} y=${detail.y}`)
-  refresh()
+  void refresh()
 }
 
 onMounted(() => {
-  refresh()
+  void refresh()
   ;(sv.value?.$el as HTMLElement | undefined)?.addEventListener(
     SCROLL_VIEW_AGENT_EVENTS.settled,
     onSettled,
@@ -66,10 +67,13 @@ onBeforeUnmount(() => {
   <div>
     <div class="h-56">
       <FluereScrollView
+        :locale="locale"
         ref="sv"
+        data-log-view
         class="h-full"
         :label="t('demos.scroll-view.agent.label')"
         @view-changed="refresh"
+        @state-changed="refresh"
       >
         <div class="space-y-fluent-s p-fluent-m">
           <div
@@ -85,26 +89,32 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="mt-fluent-m flex flex-wrap gap-fluent-s items-center">
-      <button
-        class="px-fluent-m py-fluent-s rounded-fluent-md border border-colorNeutralStroke1 bg-colorNeutralBackground1 hover:bg-colorNeutralBackground1Hover text-sm"
+      <FluereButton
+        size="small"
         @click="
           send(SCROLL_VIEW_AGENT_EVENTS.scrollBy, { y: AGENT_STEP, animationMode: 'disabled' })
         "
       >
         {{ t('demos.scroll-view.agent.buttonScrollBy', { step: AGENT_STEP }) }}
-      </button>
-      <button
-        class="px-fluent-m py-fluent-s rounded-fluent-md border border-colorNeutralStroke1 bg-colorNeutralBackground1 hover:bg-colorNeutralBackground1Hover text-sm"
-        @click="send(SCROLL_VIEW_AGENT_EVENTS.bringIntoView, { selector: TARGET_SELECTOR })"
+      </FluereButton>
+      <FluereButton
+        size="small"
+        @click="
+          send(SCROLL_VIEW_AGENT_EVENTS.bringIntoView, {
+            selector: TARGET_SELECTOR,
+            animationMode: 'disabled',
+            snapPointsMode: 'ignore',
+          })
+        "
       >
         {{ t('demos.scroll-view.agent.buttonBringIntoView', { row: TARGET_ROW }) }}
-      </button>
-      <button
-        class="px-fluent-m py-fluent-s rounded-fluent-md border border-colorNeutralStroke1 bg-colorNeutralBackground1 hover:bg-colorNeutralBackground1Hover text-sm"
+      </FluereButton>
+      <FluereButton
+        size="small"
         @click="send(SCROLL_VIEW_AGENT_EVENTS.scrollTo, { y: TOP_OFFSET })"
       >
         {{ t('demos.scroll-view.agent.buttonScrollToTop') }}
-      </button>
+      </FluereButton>
     </div>
 
     <code class="mt-fluent-m block text-xs font-mono text-colorNeutralForeground3 break-all">

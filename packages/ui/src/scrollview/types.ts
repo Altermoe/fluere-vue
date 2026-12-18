@@ -2,7 +2,7 @@
  * FluereScrollView 公共类型契约
  *
  * 对齐目标：WinUI 3（Windows App SDK）ScrollView / ScrollPresenter 规格
- * 参考：https://github.com/microsoft/microsoft-ui-xaml/tree/main/specs/ScrollingControls
+ * 参考：microsoft-ui-xaml b237d09，src/controls/dev/{ScrollView/ScrollView,ScrollPresenter/ScrollPresenterPrimitives}.idl
  *
  * 枚举值命名与 WinUI IDL 保持一一对应，Web 侧用字符串字面量表达。
  */
@@ -11,6 +11,7 @@
  * （对齐 Windows.Foundation.Numerics.Vector2 的 X / Y），保证与原生 API 一一对应。
  */
 import type { FluereLocale } from '@fluere-vue/utils'
+import type { ScrollSnapPoint, ZoomSnapPoint } from './snap-points'
 
 /* ------------------------------------------------------------------ */
 /* 枚举（对应 WinUI ScrollingControls 共享枚举）                         */
@@ -23,7 +24,7 @@ type ScrollingContentOrientation = 'vertical' | 'horizontal' | 'none' | 'both'
 type ScrollingInteractionState = 'idle' | 'interaction' | 'inertia' | 'animation'
 
 /** 用户能否通过输入滚动（对应 ScrollingScrollMode） */
-type ScrollingScrollMode = 'enabled' | 'disabled'
+type ScrollingScrollMode = 'auto' | 'enabled' | 'disabled'
 
 /** 用户能否通过输入缩放（对应 ScrollingZoomMode） */
 type ScrollingZoomMode = 'enabled' | 'disabled'
@@ -40,7 +41,7 @@ type ScrollingScrollBarVisibility = 'auto' | 'visible' | 'hidden'
 /** 动画模式（对应 ScrollingAnimationMode） */
 type ScrollingAnimationMode = 'disabled' | 'enabled' | 'auto'
 
-/** 吸附点模式（对应 ScrollingSnapPointsMode，Web 端当前为占位） */
+/** 吸附点模式（对应 ScrollingSnapPointsMode） */
 type ScrollingSnapPointsMode = 'default' | 'ignore'
 
 /** 被忽略的输入种类（对应 ScrollingInputKinds 位标志） */
@@ -58,7 +59,7 @@ interface ScrollingScrollOptions {
   animationMode?: ScrollingAnimationMode
 
   /**
-   * 吸附点是否生效（WinUI 中吸附点为规划功能，Web 端当前仅保留 API 占位）
+   * 吸附点是否生效，ignore 跳过本次吸附
    * @default 'default'
    */
   snapPointsMode?: ScrollingSnapPointsMode
@@ -72,7 +73,7 @@ interface ScrollingZoomOptions {
   animationMode?: ScrollingAnimationMode
 
   /**
-   * 吸附点是否生效（预留）
+   * 吸附点是否生效，ignore 跳过本次吸附
    * @default 'default'
    */
   snapPointsMode?: ScrollingSnapPointsMode
@@ -83,15 +84,21 @@ interface ScrollingZoomOptions {
 /* ------------------------------------------------------------------ */
 
 interface ScrollingScrollAnimationStartingEventArgs {
-  /** 动画起始位置（内容坐标，未缩放） */
+  /** Web 动画定制。可在回调中调整毫秒数或替换进度函数。 */
+  duration: number
+  easing?: (progress: number) => number
+  /** 动画起始位置（已缩放偏移） */
   startPosition: { x: number; y: number }
-  /** 动画结束位置（内容坐标，未缩放） */
+  /** 动画结束位置（已缩放偏移） */
   endPosition: { x: number; y: number }
   /** 关联的 correlation ID */
   correlationId: number
 }
 
 interface ScrollingZoomAnimationStartingEventArgs {
+  /** Web 动画定制。可在回调中调整毫秒数或替换进度函数。 */
+  duration: number
+  easing?: (progress: number) => number
   /** 缩放中心点（视口坐标） */
   centerPoint: { x: number; y: number }
   /** 起始缩放系数 */
@@ -148,14 +155,10 @@ interface ScrollingAnchorRequestedEventArgs {
  * 缺省分量按「保持不变」（scroll-to）/「不移动」（scroll-by）处理，
  * 非有限数与错误类型一律忽略（不抛错、不改动视图）。
  */
-interface ScrollingAgentScrollDetail {
+interface ScrollingAgentScrollDetail extends ScrollingScrollOptions {
   /** 目标绝对偏移（scroll-to）/ 偏移增量（scroll-by） */
   x?: number
   y?: number
-  /**
-   * 是否允许动画，默认 `'auto'`（与程序化 API 一致，尊重 prefers-reduced-motion）
-   */
-  animationMode?: ScrollingAnimationMode
 }
 
 /**
@@ -163,7 +166,7 @@ interface ScrollingAgentScrollDetail {
  * `element` 优先；未给时用 `selector` 在组件根内查询。
  * 目标必须位于内容区内，否则本次命令为空操作。
  */
-interface ScrollingAgentBringIntoViewDetail {
+interface ScrollingAgentBringIntoViewDetail extends ScrollingScrollOptions {
   element?: HTMLElement
   selector?: string
   /** 目标进入视口时保留的边距（像素），默认 0 */
@@ -215,6 +218,10 @@ interface ScrollViewEmits {
  * 内部 composable 统一使用该类型，避免对可选字段做空值判断。
  */
 interface ResolvedScrollViewProps {
+  horizontalSnapPoints: readonly ScrollSnapPoint[]
+  verticalSnapPoints: readonly ScrollSnapPoint[]
+  zoomSnapPoints: readonly ZoomSnapPoint[]
+  xyFocusKeyboardNavigation: boolean
   contentOrientation: ScrollingContentOrientation
   horizontalScrollMode: ScrollingScrollMode
   verticalScrollMode: ScrollingScrollMode
@@ -237,17 +244,34 @@ interface ResolvedScrollViewProps {
   agentCommands: boolean
 }
 
+interface ScrollingControllerSlot {
+  offset: number
+  maxOffset: number
+  viewport: number
+  enabled: boolean
+  scrollTo: (value: number, options?: ScrollingScrollOptions) => number
+  scrollBy: (delta: number, options?: ScrollingScrollOptions) => number
+}
+
 interface FluereScrollViewProps {
+  /** 水平、垂直吸附点采用未缩放的内容坐标。 */
+  horizontalSnapPoints?: readonly ScrollSnapPoint[]
+  verticalSnapPoints?: readonly ScrollSnapPoint[]
+  /** 缩放吸附点采用倍率。 */
+  zoomSnapPoints?: readonly ZoomSnapPoint[]
+  /** 方向键优先在空间上移动焦点，默认按滚动键处理。 */
+  xyFocusKeyboardNavigation?: boolean
+
   /**
    * 内容布局方向，决定内容如何受视口约束
    * @default 'vertical'
    */
   contentOrientation?: ScrollingContentOrientation
 
-  /** 是否允许用户水平滚动 @default 'enabled' */
+  /** 是否允许用户水平滚动 @default 'auto' */
   horizontalScrollMode?: ScrollingScrollMode
 
-  /** 是否允许用户垂直滚动 @default 'enabled' */
+  /** 是否允许用户垂直滚动 @default 'auto' */
   verticalScrollMode?: ScrollingScrollMode
 
   /** 水平滚动条展示策略 @default 'auto' */
@@ -259,9 +283,9 @@ interface FluereScrollViewProps {
   /**
    * 水平滚动链式传递 @default 'auto'
    *
-   * 鼠标滚轮采用与 WinUI 3 对齐的归属模型：指针位于本组件内、且该方向确实可
-   * 滚动时，本次滚轮由本组件独占 —— 无论是否到达滚动极限，都不会滚到外层
-   * ScrollView；只有指针落在不属于任何子滚动容器的元素上时，外层才接管。
+   * Web 鼠标滚轮采用独立的归属模型：指针位于本组件内、且该方向确实可
+   * 滚动时，默认由本组件独占。触摸和笔的 auto 与 always 允许将剩余量传给
+   * 父级 ScrollView，never 截止。鼠标滚轮对各模式的处理如下。
    *  - `auto` / `never`：到滚动极限时吞掉滚轮（等价 overscroll-behavior:
    *    contain，页面等原生祖先同样不滚动）；
    *  - `always`：保留旧的链式行为，把本方向未消化的剩余增量显式交给外层。
@@ -298,14 +322,14 @@ interface FluereScrollViewProps {
 
   /**
    * 水平锚点比例（0~1）。NaN 表示不启用水平锚定。
-   * 0 让内容左缘贴住视口左缘；1 让内容右缘贴住视口右缘。
-   * @default NaN
+   * 0 和 1 分别以逻辑起点和终点为准，RTL 下起点为右侧。
+   * @default 0
    */
   horizontalAnchorRatio?: number
 
   /**
    * 垂直锚点比例（0~1）。NaN 表示不启用垂直锚定。
-   * @default NaN
+   * @default 0
    */
   verticalAnchorRatio?: number
 
@@ -351,6 +375,7 @@ export type {
   ScrollingBringingIntoViewEventArgs,
   ScrollingChainMode,
   ScrollingContentOrientation,
+  ScrollingControllerSlot,
   ScrollingInputKinds,
   ScrollingInteractionState,
   ScrollingRailMode,

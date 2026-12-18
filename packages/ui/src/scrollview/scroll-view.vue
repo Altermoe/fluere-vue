@@ -1,7 +1,10 @@
 <script setup lang="ts">
 /**
  * FluereScrollView 组件：WinUI 3（Windows App SDK）ScrollView 的 Web 对齐实现。
- * 参考：https://github.com/microsoft/microsoft-ui-xaml/tree/main/specs/ScrollingControls
+ * 对照 WinUI Gallery v3.1.0 → microsoft-ui-xaml winui3/release/2.7.1-experimental
+ * （b237d09），src/controls/dev/ScrollView/ScrollView.xaml、ScrollView.cpp、
+ * ScrollBarController.cpp 和 ScrollPresenter/ScrollPresenter.cpp。
+ * 模板保留横纵滚动条和交角，Web 侧允许用具名插槽分别替换两轴控制器。
  *
  * 本文件仅做「装配」：创建 core 并组合各职责 composable（测量 / 动画 / 惯性 /
  * 锚点 / 滚轮 / 触控 / 滚动条 / 键盘），业务逻辑按功能拆分到同目录模块：
@@ -21,7 +24,9 @@
  *  - use-pointer-input.ts      笔输入（Pointer Events，含指针捕获）
  *  - use-pinch-input.ts        双指捏合缩放
  *  - use-scrollbar-input.ts    滚动条拖拽 / 轨道翻页 / 两端步进按钮
- *  - use-keyboard-input.ts     键盘方向键滚动
+ *  - use-keyboard-input.ts     键盘滚动与 XY 焦点导航
+ *  - use-gamepad-input.ts      标准手柄输入
+ *  - snap-points.ts            固定点、重复点与方向吸附
  *
  * Props 类型定义见 ./types.ts（对外由 @fluere-vue/ui 重新导出）。
  */
@@ -29,10 +34,11 @@
 import { useScopeMessages } from '@fluere-vue/hooks'
 import type { FluereLocale } from '@fluere-vue/utils'
 import { computed, useId } from 'vue'
+import { FOCUS_VISUAL_CLASS } from '../focus-visual/use-focus-visual'
 import { createScrollViewCore } from './core'
 import { createScrollViewEvents } from './events'
 import { scrollViewLocale } from './locale'
-import type { FluereScrollViewProps, ScrollViewEmits } from './types'
+import type { FluereScrollViewProps, ScrollViewEmits, ScrollingControllerSlot } from './types'
 import { useAgentSurface } from './use-agent-surface'
 import { useAnchor } from './use-anchor'
 import { useAnimation } from './use-animation'
@@ -65,8 +71,8 @@ interface TrackStep {
 
 const props = withDefaults(defineProps<FluereScrollViewProps>(), {
   contentOrientation: 'vertical',
-  horizontalScrollMode: 'enabled',
-  verticalScrollMode: 'enabled',
+  horizontalScrollMode: 'auto',
+  verticalScrollMode: 'auto',
   horizontalScrollBarVisibility: 'auto',
   verticalScrollBarVisibility: 'auto',
   horizontalScrollChainMode: 'auto',
@@ -78,8 +84,12 @@ const props = withDefaults(defineProps<FluereScrollViewProps>(), {
   ignoredInputKinds: () => [],
   minZoomFactor: 0.1,
   maxZoomFactor: 10,
-  horizontalAnchorRatio: Number.NaN,
-  verticalAnchorRatio: Number.NaN,
+  horizontalAnchorRatio: 0,
+  verticalAnchorRatio: 0,
+  horizontalSnapPoints: () => [],
+  verticalSnapPoints: () => [],
+  zoomSnapPoints: () => [],
+  xyFocusKeyboardNavigation: false,
   background: undefined,
   tabIndex: 0,
   label: undefined,
@@ -99,6 +109,11 @@ const HORIZONTAL_TRACK_STEPS = computed<TrackStep[]>(() => [
   { key: 'increment', direction: 1, label: scrollI18n.t('scrollRight') },
 ])
 
+defineSlots<{
+  default?: () => unknown
+  horizontalScrollController?: (props: ScrollingControllerSlot) => unknown
+  verticalScrollController?: (props: ScrollingControllerSlot) => unknown
+}>()
 const emit = defineEmits<ScrollViewEmits>()
 
 /**
@@ -126,13 +141,13 @@ const anchor = useAnchor(core)
 useMeasurement(core, anchor)
 const wheel = useWheelInput(core, bars, api, animation)
 /** 平移 / 捏合共用状态机：由触摸层（原生 Touch Events）与指针层（笔）共同驱动 */
-const gesture = usePanGesture(core, bars, animation, inertia)
+const gesture = usePanGesture(core, bars, animation, inertia, api)
 const pointer = usePointerInput(core, gesture)
 // 触摸层自行在 presenter 上注册原生触摸监听（非 passive，touchmove 时独占手势），
 // 因此无需模板绑定，也不使用其返回值。
 useTouchInput(core, gesture)
 const scrollbar = useScrollbarInput(core, bars, api, animation, inertia)
-const keyboard = useKeyboardInput(core, api)
+const keyboard = useKeyboardInput(core, api, animation)
 
 /* 模板用到的绑定（顶层解构，确保模板内 ref 自动解包） */
 const {
@@ -153,7 +168,10 @@ const {
   barsImmediate,
   panningActive,
   trackExpanded,
+  barClasses,
+  onFocusIn,
   onPointerOverViewport,
+  onPointerMoveViewport,
   onPointerOutViewport,
   onBarPointerEnter,
   onBarPointerLeave,
@@ -175,7 +193,45 @@ const {
   onBringIntoView,
 } = agent
 
-/** 双轴滚动条同时可见：两条轨道需各自让出角落，避免两端箭头相互重叠 */
+// 自定义控制器只在对应的具名插槽存在时订阅偏移，让普通列表在滚动时无需重渲染插槽。
+const createController = (horizontal: boolean) => {
+  const enabled = horizontal ? core.canScrollHorizontal : core.canScrollVertical
+  const offset = horizontal ? core.offsetX : core.offsetY
+  const clamp = horizontal ? core.clampX : core.clampY
+  const snap = horizontal ? core.snapX : core.snapY
+  const scrollTo: ScrollingControllerSlot['scrollTo'] = (value, options) => {
+    if (!enabled() || !Number.isFinite(value)) {
+      return -1
+    }
+    const next = options?.snapPointsMode === 'ignore' ? value : snap(clamp(value))
+    // 控制器只操作本轴，另一轴可能正停在两个吸附点之间。
+    return api.scrollTo(
+      horizontal ? next : core.offsetX.value,
+      horizontal ? core.offsetY.value : next,
+      {
+        animationMode: options?.animationMode,
+        snapPointsMode: 'ignore',
+      },
+    )
+  }
+  const scrollBy: ScrollingControllerSlot['scrollBy'] = (delta, options) => {
+    const pending = animation.getScrollTarget(horizontal ? delta : 0, horizontal ? 0 : delta)
+    const from = horizontal ? pending.x : pending.y
+    const next =
+      options?.snapPointsMode === 'ignore' ? from + delta : snap(clamp(from + delta), from)
+    return scrollTo(next, { animationMode: options?.animationMode, snapPointsMode: 'ignore' })
+  }
+  return computed<ScrollingControllerSlot>(() => ({
+    offset: offset.value,
+    viewport: horizontal ? core.viewportWidth.value : core.viewportHeight.value,
+    maxOffset: horizontal ? core.maxOffsetX.value : core.maxOffsetY.value,
+    enabled: enabled(),
+    scrollTo,
+    scrollBy,
+  }))
+}
+const horizontalController = createController(true)
+const verticalController = createController(false)
 const bothBarsVisible = computed(() => computedHBarVisible.value && computedVBarVisible.value)
 
 /* ------------------------------------------------------------------ */
@@ -183,6 +239,18 @@ const bothBarsVisible = computed(() => computedHBarVisible.value && computedVBar
 /* ------------------------------------------------------------------ */
 
 defineExpose({
+  get computedHorizontalScrollMode() {
+    return core.computedHorizontalScrollMode.value
+  },
+  get computedVerticalScrollMode() {
+    return core.computedVerticalScrollMode.value
+  },
+  get computedHorizontalScrollBarVisibility() {
+    return computedHBarVisible.value ? 'visible' : 'hidden'
+  },
+  get computedVerticalScrollBarVisibility() {
+    return computedVBarVisible.value ? 'visible' : 'hidden'
+  },
   get horizontalOffset() {
     return core.offsetX.value
   },
@@ -233,6 +301,7 @@ defineExpose({
     ref="rootEl"
     class="fui-scrollview"
     :class="{
+      [FOCUS_VISUAL_CLASS]: true,
       'fui-scrollview--bars-visible': barsVisible,
       'fui-scrollview--bars-expanded': trackExpanded,
       'fui-scrollview--bars-immediate': barsImmediate,
@@ -251,7 +320,9 @@ defineExpose({
     :tabindex="props.tabIndex"
     @wheel="wheel.onWheel"
     @keydown="keyboard.onKeyDown"
+    @focusin="onFocusIn"
     @pointerover="onPointerOverViewport"
+    @pointermove="onPointerMoveViewport"
     @pointerout="onPointerOutViewport"
     @fluere:scroll-to="onScrollTo"
     @fluere:scroll-by="onScrollBy"
@@ -265,6 +336,7 @@ defineExpose({
       @pointermove="pointer.onPointerMove"
       @pointerup="pointer.onPointerUp"
       @pointercancel="pointer.onPointerUp"
+      @lostpointercapture="pointer.onPointerUp"
     >
       <div
         ref="contentEl"
@@ -277,14 +349,20 @@ defineExpose({
     </div>
 
     <!-- 横向滚动条：轨道（药丸 + 两端步进按钮）在下，滑块在上 -->
+    <slot
+      v-if="computedHBarVisible && $slots.horizontalScrollController"
+      name="horizontalScrollController"
+      v-bind="horizontalController"
+    />
     <div
-      v-if="computedHBarVisible"
+      v-else-if="computedHBarVisible"
       ref="hBarEl"
       class="fui-scrollview__scrollbar fui-scrollview__scrollbar--horizontal"
-      @pointerenter="onBarPointerEnter"
-      @pointerleave="onBarPointerLeave"
+      :class="barClasses('horizontal')"
+      @pointerenter="onBarPointerEnter('horizontal', $event)"
+      @pointerleave="onBarPointerLeave('horizontal')"
       @pointerdown="scrollbar.onHBarPointerDown"
-      @pointermove="scrollbar.onThumbPointerMove"
+      @pointermove="scrollbar.onBarPointerMove"
       @pointerup="scrollbar.onBarPointerUp"
       @pointercancel="scrollbar.onBarPointerUp"
       @lostpointercapture="scrollbar.onBarPointerUp"
@@ -298,7 +376,9 @@ defineExpose({
           class="fui-scrollview__track-button"
           :class="`fui-scrollview__track-button--${step.key}`"
           :aria-label="step.label"
+          :disabled="!core.canScrollHorizontal()"
           @pointerdown="scrollbar.onStepPointerDown('horizontal', step.direction, $event)"
+          @click="!$event.detail && scrollbar.stepOnce('horizontal', step.direction)"
         >
           <svg
             class="fui-scrollview__track-arrow"
@@ -315,6 +395,7 @@ defineExpose({
         role="scrollbar"
         tabindex="-1"
         aria-orientation="horizontal"
+        :aria-disabled="!core.canScrollHorizontal() || undefined"
         :aria-label="scrollI18n.t('horizontalScrollBar')"
         aria-valuemin="0"
         :aria-valuemax="ariaValueMaxX"
@@ -323,14 +404,20 @@ defineExpose({
       />
     </div>
     <!-- 纵向滚动条：结构与横向一致，仅轴向不同 -->
+    <slot
+      v-if="computedVBarVisible && $slots.verticalScrollController"
+      name="verticalScrollController"
+      v-bind="verticalController"
+    />
     <div
-      v-if="computedVBarVisible"
+      v-else-if="computedVBarVisible"
       ref="vBarEl"
       class="fui-scrollview__scrollbar fui-scrollview__scrollbar--vertical"
-      @pointerenter="onBarPointerEnter"
-      @pointerleave="onBarPointerLeave"
+      :class="barClasses('vertical')"
+      @pointerenter="onBarPointerEnter('vertical', $event)"
+      @pointerleave="onBarPointerLeave('vertical')"
       @pointerdown="scrollbar.onVBarPointerDown"
-      @pointermove="scrollbar.onThumbPointerMove"
+      @pointermove="scrollbar.onBarPointerMove"
       @pointerup="scrollbar.onBarPointerUp"
       @pointercancel="scrollbar.onBarPointerUp"
       @lostpointercapture="scrollbar.onBarPointerUp"
@@ -344,7 +431,9 @@ defineExpose({
           class="fui-scrollview__track-button"
           :class="`fui-scrollview__track-button--${step.key}`"
           :aria-label="step.label"
+          :disabled="!core.canScrollVertical()"
           @pointerdown="scrollbar.onStepPointerDown('vertical', step.direction, $event)"
+          @click="!$event.detail && scrollbar.stepOnce('vertical', step.direction)"
         >
           <svg
             class="fui-scrollview__track-arrow"
@@ -361,6 +450,7 @@ defineExpose({
         role="scrollbar"
         tabindex="-1"
         aria-orientation="vertical"
+        :aria-disabled="!core.canScrollVertical() || undefined"
         :aria-label="scrollI18n.t('verticalScrollBar')"
         aria-valuemin="0"
         :aria-valuemax="ariaValueMaxY"

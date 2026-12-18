@@ -1,26 +1,8 @@
 import { useReducedMotion } from '@fluere-vue/hooks'
 /**
- * 动画引擎：rAF 驱动的滚动 / 缩放动画。
- *
- * 滚动统一由「滚动驱动」承担：任意滚动原语（scrollTo / scrollBy / 滚轮 /
- * 键盘 / 轨道翻页 / bringIntoView）都把目标偏移交给 animateScrollTo，由同一
- * 套逐帧缓动逻辑（帧率无关的指数 ease-out，约 99% 在 SCROLL_ANIMATION_DURATION
- * 内收敛）驱动到目标；滚轮等连续输入通过 retarget=true 在运行中的动画上平滑
- * 续接目标，不重启、不产生跳变，也不会在快速滚动时爬行。
- *
- * 缩放保持固定时长的 decelerate 三次贝塞尔（离散目标，见 decelerateEase）。
- * 含 prefers-reduced-motion 响应：resolveAnimationMode 在 auto 模式下据此
- * 决定是否禁用动画，供程序化 API / 输入模块消费。
- *
- * 「单一 offset 写入者」不变式：滚动驱动 / 缩放动画 / 惯性都会逐帧写 offset，
- * 同一时刻只允许一个在推进。任何新动画开始前统一调用 cancelActiveAnimation，
- * 由它一并打断惯性（惯性引擎在创建时反向注册取消回调，见 registerInertiaCancel），
- * 否则两路 rAF 会互相拉扯 —— 例如惯性滑行中滚轮接管时，滚动驱动朝新目标收敛、
- * 惯性继续沿旧方向推进，表现为来回抖动。
- *
- * 帧长统一由 frame-timing 计算：rAF 时间戳可能早于启动时读到的
- * performance.now()（浏览器「帧起点」语义），负帧长会让缓动朝反方向走一步，
- * 即「刚停下再开始滚动时先反向抖一下」，逐帧积分必须按非负帧长处理。
+ * 离散滚动和缩放按 ScrollPresenter 的距离公式确定时长。连续滚轮、滚动条
+ * 按住连发时改为逐帧追踪目标，重定向不需要重启动画。
+ * 同一时刻仅允许一个动画或一段惯性写入视图。
  */
 /* oxlint-disable max-statements, max-params, no-magic-numbers, no-ternary, id-length, capitalized-comments --
  * 动画状态机属于 FluereScrollView 的复杂交互流程（对齐 WinUI 3 ScrollView）：
@@ -37,7 +19,6 @@ import {
   NEWTON_DERIVATIVE_TOLERANCE,
   NEWTON_MAX_ITERATIONS,
   NEWTON_TOLERANCE,
-  SCROLL_ANIMATION_DURATION,
   SCROLL_CHASE_DECAY,
   SCROLL_CHASE_EPSILON,
 } from './constants'
@@ -70,43 +51,64 @@ interface AnimationEngine {
    *  - retarget=true（滚轮连续增量）：在运行中的动画上平滑续接目标；无进行中
    *    动画时启动一段不补发 scroll-completed 的连续动画。
    */
-  animateScrollTo: (toX: number, toY: number, correlationId: number, retarget?: boolean) => void
+  animateScrollTo: (
+    toX: number,
+    toY: number,
+    correlationId: number,
+    retarget?: boolean,
+    options?: AnimationOptions,
+  ) => void
   /** 读取当前滚动目标（无滚动动画时即当前 offset），供滚轮 / 链式计算实际增量 */
-  getScrollTarget: () => { x: number; y: number }
+  getScrollTarget: (dx?: number, dy?: number) => { x: number; y: number }
+  getZoomTarget: () => number
   /** 启动一段围绕中心点不变的 zoom 动画（内部取消旧动画） */
   animateZoomTo: (
     nextZoom: number,
     centerPoint: { x: number; y: number },
     correlationId: number,
+    options?: AnimationOptions,
   ) => void
 }
 
-/** 滚动驱动状态：持续追逐目标 offset，支持运行中重定向 */
-interface ScrollChase {
+interface AnimationOptions {
+  duration: number
+  easing?: (progress: number) => number
+}
+
+interface AnimationBase extends AnimationOptions {
+  correlationId: number
+  startTime: number
   raf: number
+  baseOffsetX: number
+  baseOffsetY: number
+}
+
+interface ScrollAnimation extends AnimationBase {
+  kind: 'scroll'
   targetX: number
   targetY: number
-  correlationId: number
-  /** 结束时是否补发 scroll-completed（离散原语为 true，滚轮为 false） */
   emitCompletion: boolean
+  continuous: boolean
   lastTime: number
 }
 
-/** 缩放动画状态（固定时长 decelerate，离散目标） */
-interface ZoomAnimation {
-  correlationId: number
-  startTime: number
-  duration: number
+interface ZoomAnimation extends AnimationBase {
+  kind: 'zoom'
   fromZoom: number
   toZoom: number
-  /** 缩放起始时的基准 offset（内容坐标） */
-  baseOffsetX: number
-  baseOffsetY: number
   centerX: number
   centerY: number
 }
 
-/* ---- 缓动曲线（Fluent decelerate cubic-bezier(0.1, 0.9, 0.2, 1)，用于缩放） ---- */
+type ActiveAnimation = ScrollAnimation | ZoomAnimation
+
+// ScrollPresenter::GetPositionAnimation / GetZoomFactorAnimation 先截断距离再乘单位时间。
+const durationFor = (distance: number, msPerUnit: number): number =>
+  Math.min(1000, Math.max(50, Math.trunc(distance) * msPerUnit))
+const scrollDuration = (dx: number, dy: number): number => durationFor(Math.hypot(dx, dy), 5)
+const zoomDuration = (delta: number): number => durationFor(Math.abs(delta), 250)
+
+/* ---- 缓动曲线（Fluent decelerate cubic-bezier(0.1, 0.9, 0.2, 1)） ---- */
 
 /** 三次贝塞尔采样：给定 x 求 y（用于自定义缓动曲线） */
 const cubicBezierSampleX = (
@@ -149,131 +151,122 @@ const decelerateEase = (progress: number): number => {
   })
 }
 
+const sampleProgress = (current: ActiveAnimation, now: number): number => {
+  const elapsed = frameElapsedMs(now, current.startTime)
+  if (elapsed >= current.duration) {
+    return 1
+  }
+  const progress = elapsed / current.duration
+  const eased = current.easing?.(progress)
+  return eased !== undefined && Number.isFinite(eased) ? eased : decelerateEase(progress)
+}
+
 const useAnimation = (core: ScrollViewCore, bars: ScrollBars): AnimationEngine => {
-  const { offsetX, offsetY, zoomFactor, clampX, clampY, applyView, commitView, setState } = core
-
-  /* ---- 动画偏好（reduced motion） ----
-   * SSR 安全：matchMedia 能力探测与监听生命周期统一收敛到
-   * @fluere-vue/hooks 的 useReducedMotion，服务端恒为 false（动画保持启用）。 */
-
+  const { offsetX, offsetY, zoomFactor, clampX, clampY, commitView, setState } = core
   const reducedMotion = useReducedMotion()
-
   const resolveAnimationMode = (
     mode: ScrollingAnimationMode | undefined,
-  ): ScrollingAnimationMode => {
-    if (mode === 'enabled') {
-      return 'enabled'
-    }
-    if (mode === 'disabled') {
-      return 'disabled'
-    }
-    return reducedMotion.value ? 'disabled' : 'enabled'
-  }
+  ): ScrollingAnimationMode =>
+    mode && mode !== 'auto' ? mode : reducedMotion.value ? 'disabled' : 'enabled'
 
-  /* ---- 动画状态机 ---- */
-
-  let scrollChase: ScrollChase | undefined = undefined
-  let zoomAnimation: ZoomAnimation | undefined = undefined
-  let zoomRaf: number | undefined = undefined
+  let active: ActiveAnimation | undefined = undefined
   let inertiaCancel: (() => boolean) | undefined = undefined
 
   const registerInertiaCancel = (cancel: () => boolean): void => {
     inertiaCancel = cancel
   }
 
-  const cancelInertiaActivity = (): boolean => (inertiaCancel ? inertiaCancel() : false)
+  const complete = (current: ActiveAnimation): void => {
+    if (current.kind === 'zoom') {
+      core.emitZoomCompleted(current.correlationId)
+    } else if (current.emitCompletion) {
+      core.emitScrollCompleted(current.correlationId)
+    }
+  }
 
   const cancelActiveAnimation = (): boolean => {
-    const cancelledChase = cancelScrollChase()
-    const cancelledZoom = cancelZoomAnimation()
-    // 惯性是第三路 offset 写入者：新动画接管前必须先停住它
-    const cancelledInertia = cancelInertiaActivity()
-    return cancelledChase || cancelledZoom || cancelledInertia
-  }
-
-  const cancelScrollChase = (): boolean => {
-    if (!scrollChase) {
-      return false
+    const current = active
+    if (!current) {
+      return inertiaCancel?.() ?? false
     }
-    const cancelled = scrollChase
-    scrollChase = undefined
-    globalThis.cancelAnimationFrame(cancelled.raf)
-    if (cancelled.emitCompletion) {
-      core.emitScrollCompleted(cancelled.correlationId)
-    }
+    active = undefined
+    globalThis.cancelAnimationFrame(current.raf)
+    complete(current)
     return true
   }
 
-  const cancelZoomAnimation = (): boolean => {
-    if (!zoomAnimation) {
+  const applyScrollFrame = (current: ScrollAnimation, now: number): boolean => {
+    current.targetX = clampX(current.targetX)
+    current.targetY = clampY(current.targetY)
+    const deltaTime = frameStepSeconds(now, current.lastTime)
+    current.lastTime = now
+    if (current.continuous) {
+      const dx = current.targetX - offsetX.value
+      const dy = current.targetY - offsetY.value
+      if (Math.abs(dx) > SCROLL_CHASE_EPSILON || Math.abs(dy) > SCROLL_CHASE_EPSILON) {
+        const step = 1 - Math.exp(-SCROLL_CHASE_DECAY * deltaTime)
+        offsetX.value = clampX(offsetX.value + dx * step)
+        offsetY.value = clampY(offsetY.value + dy * step)
+        return false
+      }
+    } else if (frameElapsedMs(now, current.startTime) < current.duration) {
+      const eased = sampleProgress(current, now)
+      offsetX.value = clampX(current.baseOffsetX + (current.targetX - current.baseOffsetX) * eased)
+      offsetY.value = clampY(current.baseOffsetY + (current.targetY - current.baseOffsetY) * eased)
       return false
     }
-    const cancelled = zoomAnimation
-    zoomAnimation = undefined
-    if (zoomRaf !== undefined) {
-      globalThis.cancelAnimationFrame(zoomRaf)
-      zoomRaf = undefined
-    }
-    core.emitZoomCompleted(cancelled.correlationId)
+    offsetX.value = current.targetX
+    offsetY.value = current.targetY
     return true
   }
 
-  /* ---- 滚动驱动（所有滚动原语共用的缓动逻辑） ---- */
-
-  const scrollChaseTick = (now: number): void => {
-    const chase = scrollChase
-    if (!chase) {
-      return
-    }
-    // 目标随内容边界实时收敛，避免内容尺寸变化后动画无法停止
-    chase.targetX = clampX(chase.targetX)
-    chase.targetY = clampY(chase.targetY)
-    const deltaTime = frameStepSeconds(now, chase.lastTime)
-    chase.lastTime = now
-    const deltaX = chase.targetX - offsetX.value
-    const deltaY = chase.targetY - offsetY.value
-    if (Math.abs(deltaX) <= SCROLL_CHASE_EPSILON && Math.abs(deltaY) <= SCROLL_CHASE_EPSILON) {
-      offsetX.value = chase.targetX
-      offsetY.value = chase.targetY
-      finishScrollChase(chase)
-      return
-    }
-    // 帧率无关的指数 ease-out：单帧闭合比例随 dt 自适应，整体约 99% 在
-    // SCROLL_ANIMATION_DURATION 内收敛，与固定时长 decelerate 的观感一致
-    const step = 1 - Math.exp(-SCROLL_CHASE_DECAY * deltaTime)
-    offsetX.value = clampX(offsetX.value + deltaX * step)
-    offsetY.value = clampY(offsetY.value + deltaY * step)
-    commitView()
-    chase.raf = globalThis.requestAnimationFrame(scrollChaseTick)
+  const applyZoomFrame = (current: ZoomAnimation, now: number): boolean => {
+    current.toZoom = core.clampZoom(current.toZoom)
+    const finished = frameElapsedMs(now, current.startTime) >= current.duration
+    const nextZoom = finished
+      ? current.toZoom
+      : core.clampZoom(
+          current.fromZoom + (current.toZoom - current.fromZoom) * sampleProgress(current, now),
+        )
+    zoomFactor.value = nextZoom
+    const ratio = nextZoom / current.fromZoom
+    offsetX.value = clampX(core.scaleAboutCenter(current.baseOffsetX, current.centerX, ratio))
+    offsetY.value = clampY(core.scaleAboutCenter(current.baseOffsetY, current.centerY, ratio))
+    return finished
   }
 
-  const finishScrollChase = (chase: ScrollChase): void => {
-    scrollChase = undefined
-    setState('idle')
-    applyView()
-    if (chase.emitCompletion) {
-      core.emitScrollCompleted(chase.correlationId)
+  const tick = (now: number): void => {
+    const current = active
+    if (!current) {
+      return
+    }
+    const beforeX = offsetX.value
+    const beforeY = offsetY.value
+    const beforeZoom = zoomFactor.value
+    const finished =
+      current.kind === 'scroll' ? applyScrollFrame(current, now) : applyZoomFrame(current, now)
+    if (offsetX.value !== beforeX || offsetY.value !== beforeY || zoomFactor.value !== beforeZoom) {
+      commitView()
+    }
+    // 事件处理函数可能在当前帧同步发起另一条命令。
+    if (active !== current) {
+      return
+    }
+    if (finished) {
+      active = undefined
+      setState('idle')
+      complete(current)
+    } else {
+      current.raf = globalThis.requestAnimationFrame(tick)
     }
   }
 
-  const startScrollChase = (
-    toX: number,
-    toY: number,
-    correlationId: number,
-    emitCompletion: boolean,
-  ): void => {
+  const start = (current: ActiveAnimation): void => {
     cancelActiveAnimation()
-    scrollChase = {
-      raf: 0,
-      targetX: clampX(toX),
-      targetY: clampY(toY),
-      correlationId,
-      emitCompletion,
-      lastTime: globalThis.performance.now(),
-    }
+    active = current
+    current.raf = globalThis.requestAnimationFrame(tick)
     setState('animation')
     bars.showBars(true)
-    scrollChase.raf = globalThis.requestAnimationFrame(scrollChaseTick)
   }
 
   const animateScrollTo = (
@@ -281,114 +274,78 @@ const useAnimation = (core: ScrollViewCore, bars: ScrollBars): AnimationEngine =
     toY: number,
     correlationId: number,
     retarget = false,
+    options?: AnimationOptions,
   ): void => {
-    if (retarget) {
-      if (scrollChase) {
-        // 滚轮连续增量：平滑续接目标，不重启、不产生跳变
-        scrollChase.targetX = clampX(toX)
-        scrollChase.targetY = clampY(toY)
-        return
-      }
-      // 滚轮首次触发：启动一段不补发 completed 的连续滚动动画
-      startScrollChase(toX, toY, correlationId, false)
+    const targetX = clampX(toX)
+    const targetY = clampY(toY)
+    if (retarget && active?.kind === 'scroll') {
+      active.targetX = targetX
+      active.targetY = targetY
+      active.continuous = true
       return
     }
-    startScrollChase(toX, toY, correlationId, true)
-  }
-
-  const getScrollTarget = (): { x: number; y: number } =>
-    scrollChase
-      ? { x: scrollChase.targetX, y: scrollChase.targetY }
-      : { x: offsetX.value, y: offsetY.value }
-
-  /* ---- 缩放动画（固定时长 decelerate，离散目标） ---- */
-
-  const applyZoomAnimationFrame = (current: ZoomAnimation, eased: number): void => {
-    const nextZoom = current.fromZoom + (current.toZoom - current.fromZoom) * eased
-    zoomFactor.value = nextZoom
-    offsetX.value = clampX(
-      core.scaleAboutCenter(current.baseOffsetX, current.centerX, nextZoom / current.fromZoom),
-    )
-    offsetY.value = clampY(
-      core.scaleAboutCenter(current.baseOffsetY, current.centerY, nextZoom / current.fromZoom),
-    )
-  }
-
-  const finishZoomAnimation = (current: ZoomAnimation): void => {
-    zoomFactor.value = current.toZoom
-    offsetX.value = clampX(
-      core.scaleAboutCenter(
-        current.baseOffsetX,
-        current.centerX,
-        current.toZoom / current.fromZoom,
-      ),
-    )
-    offsetY.value = clampY(
-      core.scaleAboutCenter(
-        current.baseOffsetY,
-        current.centerY,
-        current.toZoom / current.fromZoom,
-      ),
-    )
-    zoomAnimation = undefined
-    zoomRaf = undefined
-    setState('idle')
-    applyView()
-    core.emitZoomCompleted(current.correlationId)
-  }
-
-  const zoomAnimationTick = (now: number): void => {
-    const current = zoomAnimation
-    if (!current) {
-      return
-    }
-    // 绝对时长动画：只做非负钳制，不按帧长封顶（否则后台恢复后进度会永远补不回来）
-    const elapsed = frameElapsedMs(now, current.startTime)
-    const progress = Math.min(1, elapsed / current.duration)
-    const eased = decelerateEase(progress)
-
-    applyZoomAnimationFrame(current, eased)
-
-    if (progress >= 1) {
-      finishZoomAnimation(current)
-      return
-    }
-    commitView()
-    zoomRaf = globalThis.requestAnimationFrame(zoomAnimationTick)
+    const now = globalThis.performance.now()
+    start({
+      kind: 'scroll',
+      correlationId,
+      raf: 0,
+      targetX,
+      targetY,
+      baseOffsetX: offsetX.value,
+      baseOffsetY: offsetY.value,
+      continuous: retarget,
+      emitCompletion: !retarget,
+      startTime: now,
+      lastTime: now,
+      duration:
+        options?.duration ?? scrollDuration(targetX - offsetX.value, targetY - offsetY.value),
+      easing: options?.easing,
+    })
   }
 
   const animateZoomTo = (
     nextZoom: number,
     centerPoint: { x: number; y: number },
     correlationId: number,
+    options?: AnimationOptions,
   ): void => {
-    cancelActiveAnimation()
-    zoomAnimation = {
+    const toZoom = core.clampZoom(nextZoom)
+    start({
+      kind: 'zoom',
       correlationId,
+      raf: 0,
       startTime: globalThis.performance.now(),
-      duration: SCROLL_ANIMATION_DURATION,
+      duration: options?.duration ?? zoomDuration(toZoom - zoomFactor.value),
+      easing: options?.easing,
       fromZoom: zoomFactor.value,
-      toZoom: nextZoom,
+      toZoom,
       baseOffsetX: offsetX.value,
       baseOffsetY: offsetY.value,
       centerX: centerPoint.x,
       centerY: centerPoint.y,
-    }
-    setState('animation')
-    bars.showBars(true)
-    zoomRaf = globalThis.requestAnimationFrame(zoomAnimationTick)
+    })
   }
 
+  // 同向的连续输入按目标累加，反向时立即从实际位置调头。
+  const getScrollTarget = (dx = 0, dy = 0): { x: number; y: number } => {
+    const x = offsetX.value
+    const y = offsetY.value
+    if (active?.kind !== 'scroll') {
+      return { x, y }
+    }
+    return {
+      x: (active.targetX - x) * dx < 0 ? x : active.targetX,
+      y: (active.targetY - y) * dy < 0 ? y : active.targetY,
+    }
+  }
+
+  const getZoomTarget = (): number => (active?.kind === 'zoom' ? active.toZoom : zoomFactor.value)
+
   onScopeDispose(() => {
-    if (scrollChase) {
-      globalThis.cancelAnimationFrame(scrollChase.raf)
+    if (active) {
+      globalThis.cancelAnimationFrame(active.raf)
+      active = undefined
     }
-    scrollChase = undefined
-    if (zoomRaf !== undefined) {
-      globalThis.cancelAnimationFrame(zoomRaf)
-    }
-    zoomAnimation = undefined
-    zoomRaf = undefined
   })
 
   return {
@@ -397,8 +354,9 @@ const useAnimation = (core: ScrollViewCore, bars: ScrollBars): AnimationEngine =
     registerInertiaCancel,
     animateScrollTo,
     getScrollTarget,
+    getZoomTarget,
     animateZoomTo,
   }
 }
 
-export { useAnimation, decelerateEase, type AnimationEngine }
+export { useAnimation, decelerateEase, scrollDuration, zoomDuration, type AnimationEngine }

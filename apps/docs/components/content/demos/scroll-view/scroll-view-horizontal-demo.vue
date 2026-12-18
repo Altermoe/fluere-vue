@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { FluereScrollView } from '@fluere-vue/ui'
 
-const { t } = useDocsI18n()
+const { t, locale } = useDocsI18n()
 
 /* 演示常量（避免 lint no-magic-numbers） */
 const HORIZONTAL_CARD_COUNT = 10
@@ -10,6 +10,7 @@ const HORIZONTAL_CARD_COUNT = 10
 <template>
   <div class="h-40">
     <FluereScrollView
+      :locale="locale"
       class="h-full"
       content-orientation="horizontal"
     >
