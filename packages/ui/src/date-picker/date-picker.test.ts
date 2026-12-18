@@ -32,12 +32,88 @@ const columns = () =>
 const column = (part: string) =>
   document.querySelector<HTMLElement>(`[role="spinbutton"][data-part="${part}"]`)!
 const value = (part: string) => column(part).getAttribute('aria-valuenow')
+const alt = (key: string, repeat = false) =>
+  new KeyboardEvent('keydown', { key, altKey: true, repeat, bubbles: true, cancelable: true })
 const press = async (part: string, key: string) => {
   column(part).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
   await nextTick()
 }
 
 describe('FluereDatePicker', () => {
+  it('RTL 按屏幕方向切换列，长按打开快捷键不会误确认，操作栏可用 Alt + ↑ 确认', async () => {
+    const { trigger, field } = picker({ locale: 'en', defaultValue: '2024-02-01' })
+    trigger.style.direction = 'rtl'
+    trigger.focus()
+    trigger.dispatchEvent(alt('ArrowDown'))
+    await nextTick()
+    await nextTick()
+    expect(panel()?.getAttribute('dir')).toBe('rtl')
+    column('month').dispatchEvent(alt('ArrowDown', true))
+    await nextTick()
+    expect(panel()).not.toBeNull()
+    await press('month', 'ArrowRight')
+    expect(document.activeElement).toBe(column('month'))
+    await press('month', 'ArrowLeft')
+    expect(document.activeElement).toBe(column('day'))
+    await press('day', 'ArrowUp')
+    const button = document.querySelector<HTMLButtonElement>('.fui-date-picker__accept')!
+    button.focus()
+    button.dispatchEvent(alt('ArrowUp'))
+    await nextTick()
+    expect(panel()).toBeNull()
+    expect(field()).toBe('2024-02-29')
+  })
+
+  it('按钮、滚轮与读屏复用同一套格式，动态修改格式和语言不改表单日期', async () => {
+    const { trigger, wrapper, field, open } = picker({
+      defaultValue: '2024-02-09',
+      locale: 'en',
+      yearFormat: 'year.abbreviated(2)',
+      monthFormat: 'month.abbreviated',
+      dayFormat: '{day.integer(2)} {dayofweek.abbreviated}',
+    })
+    expect(trigger.textContent).toBe('Feb09 Fri24')
+    await open()
+    expect(column('day').querySelector('[data-selected]')?.textContent).toBe('09 Fri')
+    expect(column('day').getAttribute('aria-valuetext')).toBe('09 Fri')
+    expect(column('day').getAttribute('aria-valuenow')).toBe('9')
+    await wrapper.setProps({ locale: 'zh-Hans', monthFormat: '{month.integer(2)} 月' })
+    expect(columns()).toEqual(['year', 'month', 'day'])
+    expect(trigger.textContent).toBe('2402 月09 周五')
+    expect(column('month').getAttribute('aria-valuetext')).toBe('02 月')
+    expect(field()).toBe('2024-02-09')
+    expect(wrapper.emitted('change')).toBeUndefined()
+  })
+
+  it.each([
+    ['2023-12-15', '2024-01-01'],
+    ['2026-01-15', '2025-12-31'],
+  ])('越界日期 %s 按完整边界显示和提交，直到确认才通知父级', async (input, expected) => {
+    const { wrapper, field, open } = picker({ modelValue: input, minYear: 2024, maxYear: 2025 })
+    expect(field()).toBe(expected)
+    await open()
+    expect([value('year'), value('month'), value('day')].map(Number)).toEqual(
+      expected.split('-').map(Number),
+    )
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await press('year', 'Enter')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[expected]])
+    expect(wrapper.emitted('change')).toEqual([[{ value: expected, previousValue: input }]])
+  })
+
+  it('空值且今天越界时从完整边界开始，确认前不写入表单', async () => {
+    vi.setSystemTime(new Date(2026, 4, 8))
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
+    const { field, open } = picker({ maxYear: 2025 })
+    await open()
+    expect([value('year'), value('month'), value('day')]).toEqual(['2025', '12', '31'])
+    expect(field()).toBe('')
+    await press('year', 'Enter')
+    expect(field()).toBe('2025-12-31')
+  })
+
   it('嵌入模态框时允许点选，Esc 仅关闭日期浮层并还焦', async () => {
     const host = mount(FluereContentDialog, {
       attachTo: document.body,
@@ -134,7 +210,7 @@ describe('FluereDatePicker', () => {
     expect(value('day')).toBe('25')
     await wrapper.setProps({ minYear: 2025, maxYear: 2025 })
     expect(value('year')).toBe('2025')
-    expect(field()).toBe('')
+    expect(field()).toBe('2025-12-31')
     await wrapper.setProps({ maxYear: 2024 })
     expect(panel()).toBeNull()
     expect(field()).toBeNull()
@@ -157,7 +233,7 @@ describe('FluereDatePicker', () => {
     expect(template).toContain("tier: '--zIndexNavFlyout'")
     expect(template).toContain('pointer-events: auto')
     expect(wheelSource).toContain('flex: 0 0 var(--fui-date-picker-row)')
-    expect(wheelSource).toContain('color: var(--colorNeutralForegroundInverted2)')
+    expect(wheelSource).toContain('color: var(--colorStrokeFocus1)')
   })
 
   it('键盘调年会夹取闰日，Enter 提交后才更新表单并归还焦点', async () => {

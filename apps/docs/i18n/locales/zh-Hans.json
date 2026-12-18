@@ -208,6 +208,10 @@
         "selected": "已选日期 {value}",
         "empty": "尚未选择日期"
       },
+      "format": {
+        "header": "预约日期",
+        "value": "绑定值 {value}"
+      },
       "states": {
         "header": "入学日期",
         "description": "可选年份为 2023 至 2027 年。",

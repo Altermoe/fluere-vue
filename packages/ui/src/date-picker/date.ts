@@ -62,20 +62,25 @@ export const partBounds = (
 }
 
 /** 月、日独立回绕，不向相邻列进位。负偏移也允许跨越多圈。 */
-// oxlint-disable-next-line max-params -- 与 partBounds 共用相同的末两个边界参数。
-export const offsetPart = (
-  date: DateParts,
-  part: DatePart,
-  offset: number,
-  minYear: number,
-  maxYear: number,
-): DateParts => {
-  const [min, max] = partBounds(date, part, minYear, maxYear)
-  const value = date[part] + offset
+export const normalizePart = (
+  value: number,
+  [min, max]: [number, number],
+  loop: boolean,
+): number => {
+  if (!loop) {
+    return Math.min(max, Math.max(min, value))
+  }
   const size = max - min + 1
-  const next =
-    part === 'year'
-      ? Math.min(max, Math.max(min, value))
-      : min + ((((value - min) % size) + size) % size)
-  return setPart(date, part, next)
+  return min + ((((value - min) % size) + size) % size)
+}
+
+/** DatePicker 的年份限制覆盖整个公历年。越界时贴近完整边界，不保留旧月日。 */
+export const clampDate = (date: DateParts, minYear: number, maxYear: number): DateParts => {
+  if (date.year < minYear) {
+    return { year: minYear, month: 1, day: 1 }
+  }
+  if (date.year > maxYear) {
+    return { year: maxYear, month: 12, day: 31 }
+  }
+  return date
 }

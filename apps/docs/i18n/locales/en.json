@@ -213,6 +213,10 @@
         "selected": "Selected date {value}",
         "empty": "No date selected"
       },
+      "format": {
+        "header": "Appointment date",
+        "value": "Bound value {value}"
+      },
       "states": {
         "header": "Enrollment date",
         "description": "Choose a year from 2023 to 2027.",

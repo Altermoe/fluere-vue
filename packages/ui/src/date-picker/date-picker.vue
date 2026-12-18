@@ -23,6 +23,10 @@ export interface FluereDatePickerProps {
   /** 可选年份的闭区间，公历 1–9999。 */
   minYear?: number
   maxYear?: number
+  /** 常用 WinUI 公历显示格式，仅改变列文本。 */
+  yearFormat?: string
+  monthFormat?: string
+  dayFormat?: string
   yearVisible?: boolean
   monthVisible?: boolean
   dayVisible?: boolean
@@ -48,7 +52,8 @@ import { computed, nextTick, ref, useId, watch } from 'vue'
 import { useFlyout } from '../flyout/use-flyout'
 import { useFocusVisual } from '../focus-visual/use-focus-visual'
 import FluerePortal from '../overlay/portal.vue'
-import { formatDate, parseDate, setPart, type DatePart, type DateParts } from './date'
+import { clampDate, formatDate, parseDate, setPart, type DatePart, type DateParts } from './date'
+import { createDateFormatter } from './date-format'
 import DateWheel from './date-wheel.vue'
 import { datePickerLocale } from './locale'
 import { usePickerPosition } from './use-picker-position'
@@ -62,6 +67,9 @@ const props = withDefaults(defineProps<FluereDatePickerProps>(), {
   defaultOpen: false,
   minYear: undefined,
   maxYear: undefined,
+  yearFormat: 'year.full',
+  monthFormat: '{month.full}',
+  dayFormat: 'day',
   yearVisible: true,
   monthVisible: true,
   dayVisible: true,
@@ -84,25 +92,18 @@ const focusVisual = useFocusVisual()
 const trigger = ref<HTMLButtonElement | null>(null)
 const panel = ref<HTMLElement | null>(null)
 const label = computed(() => props.label || props.header || t('choose'))
-const parts = computed(() => {
-  const order: DatePart[] =
-    locale.value === 'en' ? ['month', 'day', 'year'] : ['year', 'month', 'day']
-  return order.filter((part) => props[`${part}Visible`])
-})
+const formatter = computed(() => createDateFormatter(locale.value, props))
+const parts = computed(() => formatter.value.order.filter((part) => props[`${part}Visible`]))
 // 模板中日 / 月 / 年的星号列宽分别为 78* / 132* / 78*，隐藏列不占位。
 const columns = computed(() =>
   parts.value.map((part) => (part === 'month' ? '132fr' : '78fr')).join(' '),
 )
 
-// Intl 仅负责生成月份名称。用固定 UTC 参考月避免服务器与浏览器时区影响显示。
-const monthNames = computed(() => {
-  const formatter = new Intl.DateTimeFormat(locale.value, { month: 'long', timeZone: 'UTC' })
-  return Array.from({ length: 12 }, (_, index) => formatter.format(Date.UTC(2000, index)))
-})
-const formatPart = (part: DatePart, value: number): string =>
-  part === 'month' ? monthNames.value[value - 1]! : String(value)
-
-const currentYear = new Date().getFullYear()
+const today = (): DateParts => {
+  const now = new Date()
+  return { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() }
+}
+const currentYear = today().year
 const minYear = computed(() => props.minYear ?? currentYear - 100)
 const maxYear = computed(() => props.maxYear ?? currentYear + 100)
 const validRange = computed(
@@ -115,12 +116,16 @@ const validRange = computed(
 )
 const disabled = computed(() => props.disabled || !validRange.value || !parts.value.length)
 const internalValue = ref(props.defaultValue)
-const selected = computed(() => {
-  const value = parseDate(props.modelValue === undefined ? internalValue.value : props.modelValue)
-  return value && validRange.value && value.year >= minYear.value && value.year <= maxYear.value
-    ? value
-    : null
-})
+// DatePicker_Partial.cpp::OnDateChanged 与 DatePickerFlyoutPresenter::UpdateState。
+// 表单使用有效范围内的值，父级传入的日期仅在用户确认时回写。
+const original = computed(() =>
+  parseDate(props.modelValue === undefined ? internalValue.value : props.modelValue),
+)
+const selected = computed(() =>
+  original.value && validRange.value
+    ? clampDate(original.value, minYear.value, maxYear.value)
+    : null,
+)
 const committed = computed(() => selected.value && formatDate(selected.value))
 
 const internalOpen = ref(props.defaultOpen)
@@ -160,36 +165,72 @@ watch(disabled, (value) => {
   }
 })
 // 无退出动画，关闭时销毁滚轮并清理临时状态。外部回写或范围变化时重新取值。
-const draft = ref<DateParts | null>(null)
+const draft = ref(today())
+const preview = ref<DateParts | null>(null)
+// 换列时先让上一列落位。下一列在同一次输入中就能读取新日期，无须等待 Vue 刷新 props。
+const getDate = (): DateParts => preview.value ?? draft.value
+const wheels = ref<InstanceType<typeof DateWheel>[]>([])
+const revision = ref(0)
+const direction = ref<'rtl' | 'ltr'>('ltr')
 watch(
-  [isOpen, selected, minYear, maxYear],
-  ([open, date]) => {
+  [isOpen, trigger],
+  ([open, button]) => {
+    if (open && button) {
+      const dir = button.ownerDocument.defaultView?.getComputedStyle(button).direction
+      direction.value =
+        (dir || button.closest('[dir]')?.getAttribute('dir')) === 'rtl' ? 'rtl' : 'ltr'
+    }
+  },
+  { flush: 'post', immediate: true },
+)
+
+// LoopingSelector::Balance 在整行落位后才改选中值。预览不作为下一行的计算基准，
+// 因此从 1 月 31 日连续越过 2 月到 3 月仍选中 31 日。
+const selectPart = (part: DatePart, value: number, final: boolean): void => {
+  if (!isOpen.value) {
+    return
+  }
+  const date = setPart(draft.value, part, value)
+  if (final) {
+    draft.value = date
+    preview.value = null
+  } else {
+    preview.value = date
+  }
+}
+const settleWheels = (except?: DatePart): void => {
+  for (const wheel of wheels.value) {
+    if (wheel.part !== except) {
+      wheel.settle()
+    }
+  }
+}
+watch(
+  [isOpen, selected, minYear, maxYear, parts],
+  ([open, date, min, max], [wasOpen, oldDate, oldMin, oldMax]) => {
+    // 只有列重排时才结算旧轨迹。同时收到新日期或范围时，由外部值优先。
+    if (open && wasOpen && date === oldDate && min === oldMin && max === oldMax) {
+      settleWheels()
+      return
+    }
+    revision.value += 1
+    preview.value = null
     if (!open) {
-      draft.value = null
       flyout.finishClose()
       return
     }
-    if (date) {
-      draft.value = date
-      return
-    }
-    const now = new Date()
-    const today = { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate() }
-    draft.value = setPart(
-      today,
-      'year',
-      Math.max(minYear.value, Math.min(maxYear.value, today.year)),
-    )
+    draft.value = date ?? clampDate(today(), min, max)
   },
   { immediate: true },
 )
 
 const accept = (): void => {
-  if (!draft.value || !isOpen.value) {
+  if (!isOpen.value) {
     return
   }
+  settleWheels()
   const value = formatDate(draft.value)
-  const previousValue = committed.value
+  const previousValue = original.value && formatDate(original.value)
   if (value !== previousValue) {
     if (props.modelValue === undefined) {
       internalValue.value = value
@@ -200,10 +241,25 @@ const accept = (): void => {
   flyout.close()
 }
 
+const onPanelKey = (event: KeyboardEvent): void => {
+  if (
+    !event.defaultPrevented &&
+    event.altKey &&
+    (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+  ) {
+    event.preventDefault()
+    if (!event.repeat) {
+      accept()
+    }
+  }
+}
+
 const onTriggerKey = (event: KeyboardEvent): void => {
   if (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
     event.preventDefault()
-    flyout.toggle()
+    if (!event.repeat) {
+      flyout.open()
+    }
   }
 }
 // 列被隐藏或因语言切换而重排时，保留原列焦点；若已隐藏则退回首个可见列。
@@ -219,12 +275,15 @@ watch(parts, async (visible, previous) => {
 
 const focusPart = (part: DatePart | undefined): void => {
   if (part) {
-    panel.value?.querySelector<HTMLElement>(`[role="spinbutton"][data-part="${part}"]`)?.focus()
+    panel.value
+      ?.querySelector<HTMLElement>(`[role="spinbutton"][data-part="${part}"]`)
+      ?.focus({ preventScroll: true })
   }
 }
 // DateTimePickerFlyoutHelper::OnKeyDownImpl 在可见列间移动，边缘不回绕。
-const moveFocus = (part: DatePart, direction: number): void => {
-  focusPart(parts.value[parts.value.indexOf(part) + direction])
+const moveFocus = (part: DatePart, delta: number): void => {
+  const step = direction.value === 'rtl' ? -delta : delta
+  focusPart(parts.value[parts.value.indexOf(part) + step])
 }
 </script>
 
@@ -263,7 +322,9 @@ const moveFocus = (part: DatePart, direction: number): void => {
           :data-part="part"
           class="fui-date-picker__field"
         >
-          {{ selected ? formatPart(part, selected[part]) : t(part) }}
+          <span class="fui-date-picker__field-text">{{
+            selected ? formatter.formatPart(part, selected) : t(part)
+          }}</span>
         </span>
       </span>
     </button>
@@ -284,7 +345,7 @@ const moveFocus = (part: DatePart, direction: number): void => {
     <FluerePortal>
       <!-- 加入 reka 焦点栈，暂停父级 ContentDialog 的焦点陷阱。归还仍由 useFocusTrap 负责。 -->
       <FocusScope
-        v-if="isOpen && draft"
+        v-if="isOpen"
         as-child
         @unmount-auto-focus.prevent
       >
@@ -294,7 +355,9 @@ const moveFocus = (part: DatePart, direction: number): void => {
           class="fui-date-picker__panel"
           :style="[layerStyle, position]"
           :aria-label="label"
+          :dir="direction"
           v-bind="contentAttrs"
+          @keydown="onPanelKey"
         >
           <div
             class="fui-date-picker__wheels"
@@ -304,14 +367,17 @@ const moveFocus = (part: DatePart, direction: number): void => {
               v-for="part in parts"
               :key="part"
               :part="part"
-              :date="draft"
+              ref="wheels"
+              :get-date="getDate"
+              :revision="revision"
               :label="t(part)"
               :previous-label="t('previous')"
               :next-label="t('next')"
-              :format-part="formatPart"
+              :format-part="formatter.formatPart"
               :min-year="minYear"
               :max-year="maxYear"
-              @select="draft = $event"
+              @activate="settleWheels(part)"
+              @select="(value, final) => selectPart(part, value, final)"
               @move="moveFocus(part, $event)"
               @accept="accept"
             />
@@ -352,19 +418,39 @@ const moveFocus = (part: DatePart, direction: number): void => {
 .fui-date-picker__panel {
   --fui-date-picker-min-width: 296px;
   --fui-date-picker-max-width: 456px;
+  /* Common_themeresources_any.xaml 的 TextFillColorPrimary、Secondary、Disabled。
+     用明暗黑白 token 还原 8 位 alpha，保留空值、按下与禁用文字对底色的透射。
+     亮色 228/158/92，暗色 255/197/93，同一底色 8 位合成后 ΔE = 0。 */
+  --fui-date-picker-text: light-dark(
+    color-mix(in srgb, var(--colorStrokeFocus2) 89.412%, var(--colorTransparentBackground)),
+    var(--colorStrokeFocus2)
+  );
+  --fui-date-picker-text-secondary: light-dark(
+    color-mix(in srgb, var(--colorStrokeFocus2) 61.961%, var(--colorTransparentBackground)),
+    color-mix(in srgb, var(--colorStrokeFocus2) 77.255%, var(--colorTransparentBackground))
+  );
+  --fui-date-picker-text-disabled: light-dark(
+    color-mix(in srgb, var(--colorStrokeFocus2) 36.078%, var(--colorTransparentBackground)),
+    color-mix(in srgb, var(--colorStrokeFocus2) 36.471%, var(--colorTransparentBackground))
+  );
   box-sizing: border-box;
-  font: var(--fontWeightRegular) var(--fontSizeBase300) / var(--lineHeightBase300)
+  /* 使用控件自身的按下态，避免浏览器触摸高亮在弹层打开后继续遮盖选中行。 */
+  -webkit-tap-highlight-color: var(--colorTransparentBackground);
+  /* ContentControlThemeFontFamily 优先使用 WinUI 的可变字体，缺失时回退到基础字体栈。 */
+  font:
+    var(--fontWeightRegular) var(--fontSizeBase300) / var(--lineHeightBase300) 'Segoe UI Variable',
     var(--fontFamilyBase);
-  color: var(--colorNeutralForeground1);
+  color: var(--fui-date-picker-text);
 }
 
 .fui-date-picker {
   display: inline-flex;
   flex-direction: column;
   width: var(--fui-date-picker-min-width);
-  min-width: min(100%, var(--fui-date-picker-min-width));
-  max-width: min(100%, var(--fui-date-picker-max-width));
+  min-width: min(100%, 100vw, var(--fui-date-picker-min-width));
+  max-width: min(100%, 100vw, var(--fui-date-picker-max-width));
   vertical-align: middle;
+  overflow-wrap: anywhere;
 }
 .fui-date-picker__header {
   margin-bottom: var(--spacingVerticalXS);
@@ -373,48 +459,69 @@ const moveFocus = (part: DatePart, direction: number): void => {
   margin-top: var(--spacingVerticalXS);
   font-size: var(--fontSizeBase200);
   line-height: var(--lineHeightBase200);
-  color: var(--colorNeutralForeground2);
+  color: var(--fui-date-picker-text-secondary);
 }
 .fui-date-picker[data-disabled] .fui-date-picker__header {
-  color: var(--colorNeutralForegroundDisabled);
+  color: var(--fui-date-picker-text-disabled);
 }
 
-/* ControlFillColorDefault / Secondary / Tertiary 沿用 Select 的中性表面三档。
-   ControlElevationBorderBrush 四边用 Alpha，底边压一档 Stroke1。 */
+/* DatePickerSpacerThemeWidth 为 1。两组列共用同一模板宽度和间距。 */
 .fui-date-picker__trigger,
 .fui-date-picker__wheels {
   display: grid;
   column-gap: var(--strokeWidthThin);
   min-width: 0;
 }
+/* DatePickerButton 的 KeyTime=0。ControlFillColorDefault 的亮色白 179/255
+   与暗色白 15/255 各有同值 token。ControlFillColorDisabled 亮色同 Tertiary，
+   暗色为白 11/255。ControlElevationBorderBrush 用 1px 分边框近似 3px 渐变，
+   亮色下沿、暗色上沿用 ControlStrokeColorSecondary（41/255 黑、24/255 白），
+   按下或禁用时四边均用 Default。 */
 .fui-date-picker__trigger {
+  --fui-date-picker-stroke-secondary: light-dark(
+    color-mix(in srgb, var(--colorStrokeFocus2) 16.078%, var(--colorTransparentBackground)),
+    color-mix(in srgb, var(--colorStrokeFocus2) 9.412%, var(--colorTransparentBackground))
+  );
   box-sizing: border-box;
   padding: 0;
   min-height: var(--spacingVerticalXXXL);
-  border: var(--strokeWidthThin) solid var(--colorNeutralStrokeAlpha);
-  border-bottom-color: var(--colorNeutralStroke1);
+  border: var(--strokeWidthThin) solid var(--controlStrokeColorDefault);
+  border-top-color: light-dark(
+    var(--controlStrokeColorDefault),
+    var(--fui-date-picker-stroke-secondary)
+  );
+  border-bottom-color: light-dark(
+    var(--fui-date-picker-stroke-secondary),
+    var(--controlStrokeColorDefault)
+  );
   border-radius: var(--borderRadiusMedium);
   font: inherit;
   color: inherit;
-  background: var(--colorNeutralBackground1);
+  background: light-dark(var(--cardBackgroundFillColorDefault), var(--subtleFillColorSecondary));
   cursor: pointer;
 }
 .fui-date-picker__trigger[data-empty] {
-  color: var(--colorNeutralForeground2);
+  color: var(--fui-date-picker-text-secondary);
 }
-.fui-date-picker__trigger:enabled:hover {
-  background: var(--colorNeutralBackground1Hover);
-  color: var(--colorNeutralForeground1);
+@media (hover: hover) {
+  .fui-date-picker__trigger:enabled:hover {
+    background: var(--controlFillColorSecondary);
+    color: var(--fui-date-picker-text);
+  }
 }
 .fui-date-picker__trigger:enabled:active {
-  background: var(--colorNeutralBackground1Pressed);
-  border-bottom-color: var(--colorNeutralStrokeAlpha);
-  color: var(--colorNeutralForeground2);
+  background: var(--controlFillColorTertiary);
+  border-color: var(--controlStrokeColorDefault);
+  color: var(--fui-date-picker-text-secondary);
 }
 .fui-date-picker__trigger:disabled {
-  background: var(--colorNeutralBackgroundDisabled);
-  color: var(--colorNeutralForegroundDisabled);
-  border-bottom-color: var(--colorNeutralStrokeAlpha);
+  background: light-dark(
+    var(--controlFillColorTertiary),
+    color-mix(in srgb, var(--colorStrokeFocus2) 4.314%, var(--colorTransparentBackground))
+  );
+  color: var(--fui-date-picker-text-disabled);
+  -webkit-text-fill-color: currentColor;
+  border-color: var(--controlStrokeColorDefault);
   cursor: not-allowed;
 }
 .fui-date-picker__value {
@@ -424,10 +531,16 @@ const moveFocus = (part: DatePart, direction: number): void => {
 .fui-date-picker__field {
   --fui-date-picker-top-padding: 3px;
   position: relative;
+  min-width: 0;
   align-content: center;
   padding-block: var(--fui-date-picker-top-padding) var(--spacingVerticalSNudge);
   text-align: center;
   white-space: nowrap;
+}
+.fui-date-picker__field-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .fui-date-picker__field[data-part='month'] {
   padding-inline-start: var(--spacingHorizontalMNudge);
@@ -440,18 +553,27 @@ const moveFocus = (part: DatePart, direction: number): void => {
   inset-block: 0;
   inset-inline-end: 100%;
   width: var(--strokeWidthThin);
+  pointer-events: none;
+}
+/* DatePickerSpacerFill 与 DatePickerFlyoutPresenterSpacerFill 在暗色主题不同。 */
+.fui-date-picker__field + .fui-date-picker__field::before {
+  background: var(--controlStrokeColorDefault);
+}
+.fui-date-wheel + .fui-date-wheel::before {
   background: var(--dividerStrokeColorDefault);
 }
 
-/* AcrylicBackgroundFillColorDefaultBrush 无同值毛玻璃 token，用卡片实色近似。
-   SurfaceStrokeColorFlyoutBrush → 中性描边；投影按与 Select 相同的浮层语义取值。 */
+/* DatePickerFlyout_Partial.cpp 在打开时将 Width 和 MinWidth 都设为触发器实宽。
+   AcrylicBackgroundFillColorDefaultBrush 使用同名 FallbackColor，未模拟系统噪点。
+   SurfaceStrokeColorFlyoutBrush → 同名 token。ApplyElevationEffect 的投影按浮层
+   语义取 shadow16，原生合成器未给出等价的 CSS 模糊半径。 */
 .fui-date-picker__panel {
   --fui-date-picker-row: 40px;
   --fui-date-picker-actions: 41px;
   --fui-date-picker-height: min(398px, 100dvh);
   --fui-date-picker-size: min(
     100vw,
-    max(var(--fui-date-picker-width), var(--fui-date-picker-min-width))
+    var(--fui-date-picker-width, var(--fui-date-picker-min-width))
   );
   position: fixed;
   /* 嵌入模态框时 body 继承了 pointer-events: none，门户需要单独恢复命中。 */
@@ -471,8 +593,8 @@ const moveFocus = (part: DatePart, direction: number): void => {
   grid-template-rows: minmax(0, 1fr) var(--fui-date-picker-actions);
   width: var(--fui-date-picker-size);
   height: var(--fui-date-picker-height);
-  background: var(--colorNeutralCardBackground);
-  border: var(--strokeWidthThin) solid var(--colorNeutralStroke1);
+  background: var(--acrylicBackgroundFillColorDefault);
+  border: var(--strokeWidthThin) solid var(--surfaceStrokeColorFlyout);
   border-radius: var(--borderRadiusMedium);
   box-shadow: var(--shadow16);
   overflow: hidden;
@@ -482,7 +604,7 @@ const moveFocus = (part: DatePart, direction: number): void => {
   position: relative;
   min-height: 0;
 }
-/* HighlightRect：AccentAAFillColorDefault → 强调色，横向内收 4，整行共用同一底色。 */
+/* HighlightRect 使用 AccentAAFillColorDefault，横向内收 4，整行共用同一底色。 */
 .fui-date-picker__wheels::before {
   content: '';
   position: absolute;
@@ -493,31 +615,97 @@ const moveFocus = (part: DatePart, direction: number): void => {
   background: var(--colorCompoundBrandBackground);
   pointer-events: none;
 }
+/* AcceptDismissHostGrid 的顶线与按钮叠放，不额外占一行。41 高度内上下各 4，
+   两按钮高 33。按钮间距来自 AcceptMargin.right 和 DismissMargin.left 各 2。 */
 .fui-date-picker__actions {
+  position: relative;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: var(--spacingHorizontalXS);
-  border-top: var(--strokeWidthThin) solid var(--dividerStrokeColorDefault);
   padding: var(--spacingVerticalXS) var(--spacingHorizontalXS);
 }
+.fui-date-picker__actions::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--strokeWidthThin);
+  background: var(--dividerStrokeColorDefault);
+  pointer-events: none;
+}
+/* DateTimePickerFlyoutButtonStyle 的三态均为 KeyTime=0 离散切换。
+   generic.xaml 的 DateTimeFlyoutButtonBorderThickness 仅高对比度为 1。 */
 .fui-date-picker__actions button {
   display: grid;
   place-items: center;
+  min-width: 0;
   border: none;
   border-radius: var(--borderRadiusMedium);
-  background: var(--colorSubtleBackground);
+  background: var(--subtleFillColorTransparent);
   color: inherit;
   cursor: pointer;
   padding: var(--spacingVerticalXS);
 }
-.fui-date-picker__actions button:hover {
-  background: var(--colorSubtleBackgroundHover);
+@media (hover: hover) {
+  .fui-date-picker__actions button:hover {
+    background: var(--subtleFillColorSecondary);
+  }
 }
 .fui-date-picker__actions button:active {
-  background: var(--colorSubtleBackgroundPressed);
+  background: var(--subtleFillColorTertiary);
+}
+/* FocusVisualMargin=0，双层焦点框向内绘制，避免相邻按钮的焦点框越过间隙。 */
+.fui-date-picker__actions button:focus-visible {
+  outline-offset: calc(-1 * var(--fui-focus-visual-outer-thickness));
+  box-shadow: inset 0 0 0
+    calc(var(--fui-focus-visual-inner-thickness) + var(--fui-focus-visual-outer-thickness))
+    var(--fui-focus-visual-inner-color);
 }
 @media (forced-colors: active) {
+  .fui-date-picker,
+  .fui-date-picker__panel {
+    --fui-date-picker-text: CanvasText;
+    --fui-date-picker-text-secondary: CanvasText;
+    --fui-date-picker-text-disabled: GrayText;
+  }
+  .fui-date-picker__header {
+    forced-color-adjust: none;
+    color: ButtonText;
+  }
+  .fui-date-picker__trigger,
+  .fui-date-picker__trigger[data-empty],
+  .fui-date-picker__actions button {
+    forced-color-adjust: none;
+    color: ButtonText;
+    background: Canvas;
+    border: var(--strokeWidthThin) solid ButtonText;
+  }
+  .fui-date-picker__trigger,
+  .fui-date-picker__trigger[data-empty] {
+    background: ButtonFace;
+  }
+  .fui-date-picker__trigger:enabled:is(:hover, :active),
+  .fui-date-picker__actions button:is(:hover, :active) {
+    color: Highlight;
+    border-color: Highlight;
+    background: HighlightText;
+  }
+  .fui-date-picker__trigger:enabled:active,
+  .fui-date-picker__actions button:active {
+    background: Canvas;
+  }
+  .fui-date-picker__trigger:disabled {
+    background: Canvas;
+    color: GrayText;
+    border-color: GrayText;
+  }
+  .fui-date-picker__field + .fui-date-picker__field::before,
+  .fui-date-wheel + .fui-date-wheel::before,
+  .fui-date-picker__actions::before {
+    forced-color-adjust: none;
+    background: currentColor;
+  }
   .fui-date-picker__wheels::before {
+    forced-color-adjust: none;
     background: Highlight;
   }
 }

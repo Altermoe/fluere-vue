@@ -234,4 +234,4 @@ const useInertia = (core: ScrollViewCore, animation: AnimationEngine): InertiaEn
   return { cancelInertia, startInertia }
 }
 
-export { useInertia, type InertiaEngine, type InertiaStartOptions }
+export { axisMotion, useInertia, type InertiaEngine, type InertiaStartOptions }

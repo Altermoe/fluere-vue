@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { daysInMonth, formatDate, offsetPart, parseDate, partBounds, setPart } from './date'
+import { daysInMonth, formatDate, normalizePart, parseDate, partBounds, setPart } from './date'
 
 describe('DatePicker 公历日期', () => {
   it.each(['0001-01-01', '0096-02-29', '2000-02-29', '2024-12-31', '9999-12-31'])(
@@ -59,16 +59,15 @@ describe('DatePicker 年月日列', () => {
   })
 
   it('月与日各自双向回绕，跨多圈不改变其他列', () => {
-    const first = { year: 2024, month: 1, day: 1 }
-    expect(offsetPart(first, 'month', -25, 2020, 2030)).toEqual({ ...first, month: 12 })
-    expect(offsetPart(leapDay, 'month', 11, 2020, 2030)).toEqual({ ...leapDay, month: 1 })
-    expect(offsetPart(leapDay, 'day', 30, 2020, 2030)).toEqual({ ...leapDay, day: 1 })
-    expect(offsetPart(first, 'day', -1, 2020, 2030)).toEqual({ ...first, day: 31 })
+    expect(normalizePart(1 - 25, [1, 12], true)).toBe(12)
+    expect(normalizePart(2 + 11, [1, 12], true)).toBe(1)
+    expect(normalizePart(29 + 30, [1, 29], true)).toBe(1)
+    expect(normalizePart(1 - 1, [1, 31], true)).toBe(31)
   })
 
   it('年列在上下界停下，单年范围不动', () => {
-    expect(offsetPart(leapDay, 'year', 10, 2020, 2025)).toEqual({ year: 2025, month: 2, day: 28 })
-    expect(offsetPart(leapDay, 'year', -10, 2020, 2025)).toEqual({ ...leapDay, year: 2020 })
-    expect(offsetPart(leapDay, 'year', 1, 2024, 2024)).toEqual(leapDay)
+    expect(normalizePart(2034, [2020, 2025], false)).toBe(2025)
+    expect(normalizePart(2014, [2020, 2025], false)).toBe(2020)
+    expect(normalizePart(2025, [2024, 2024], false)).toBe(2024)
   })
 })
